@@ -1,0 +1,19 @@
+# Android / Gradle
+.gradle/
+.idea/
+build/
+local.properties
+*.iml
+*.apk
+
+# Keys and local files
+*.jks
+*.keystore
+*.p12
+*.pem
+*.log
+report*.txt
+
+# Local test output
+out/
+test-build/
