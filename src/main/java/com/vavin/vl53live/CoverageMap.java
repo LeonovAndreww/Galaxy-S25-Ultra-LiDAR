@@ -31,11 +31,11 @@ final class CoverageMap {
         float confidence() {
             float c = (passes - 1f) / (REQUIRED_PASSES - 1f);
             // геометрически несогласованные измерения не должны притворяться надёжной зелёной областью.
-            if (lastResidual > .010f) c *= Math.max(.35f, .010f / lastResidual);
+            if (passes < REQUIRED_PASSES && lastResidual > .010f) c *= Math.max(.35f, .010f / lastResidual);
             return ScanMap.clamp(c, 0, 1);
         }
         void observe(float[] camera, long ns, float travel, float residual) {
-            if (lastSeenNs == ns) return;
+            if (lastSeenNs == ns || !Float.isFinite(residual) || Math.abs(residual) > MAX_PLANE_ERROR_M) return;
             // несколько зон из одного пакета считаем одним наблюдением.
             long gap = ns - lastSeenNs;
             if (ns > lastSeenNs) {

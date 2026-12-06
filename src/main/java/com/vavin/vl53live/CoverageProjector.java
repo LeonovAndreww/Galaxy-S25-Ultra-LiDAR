@@ -56,6 +56,7 @@ final class CoverageProjector {
                 Float.MAX_VALUE, Float.MAX_VALUE, Float.MAX_VALUE
             };
             float[] grades = new float[3];
+            float stable = 0;
             int cx = cell(x), cy = cell(y), cz = cell(z);
             for (int dx = - 2; dx <= 2; dx++) for (int dy = - 2; dy <= 2; dy++) for (int dz = - 2; dz <= 2; dz++) {
                 ArrayList<Integer> near = spatial.get(key(cx + dx, cy + dy, cz + dz));
@@ -70,6 +71,8 @@ final class CoverageProjector {
                     float a = source[j] - x, b = source[j + 1] - y, c = source[j + 2] - z;
                     float d2 = a * a + b * b + c * c;
                     if (d2 > MAX_DISTANCE * MAX_DISTANCE) continue;
+                    if (normals != null && confidence[idx] >= .95f && d2 <= .030f*.030f
+                        && Math.abs(a*normals[j]+b*normals[j+1]+c*normals[j+2])<=.007f) stable=1;
                     for (int t = 0; t < 3; t++) if (d2 < nearest[t]) {
                         for (int q = 2; q > t; q--) {
                             nearest[q] = nearest[q - 1];
@@ -87,7 +90,7 @@ final class CoverageProjector {
                 sum += grades[j] * w;
                 weights += w;
             }
-            float q = weights > 0 ? ScanMap.clamp(sum / weights, 0, 1): 0;
+            float q = stable > 0 ? stable : weights > 0 ? ScanMap.clamp(sum / weights, 0, 1): 0;
             result[i] = q;
             memo.put(cache, q);
         }

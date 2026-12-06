@@ -135,8 +135,8 @@ public final class MainActivity extends Activity {
             this.rapid = fastScan;
             correction = s.bias;
             float step = finalQuality || !fastScan ? SurfaceMesh.STEP: MeshUpdatePolicy.previewStep(s.xyz.length / 3);
-            float[] raw = SurfaceMesh.build(s.xyz, s.normals, step);
-            float[] polished = MeshPolish.smooth(raw, finalQuality ? 12: fastScan ? 2: 6);
+            float[] raw = SurfaceMesh.build(s.xyz, s.normals, step, !finalQuality);
+            float[] polished = MeshPolish.smooth(raw, finalQuality ? 9: fastScan ? 4: 6);
             data = assist == null ? polished : assist.apply(polished);
             count = data.length / SurfaceMesh.STRIDE;
             area = SurfaceMesh.area(data);

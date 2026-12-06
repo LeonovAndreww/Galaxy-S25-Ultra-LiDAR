@@ -6,9 +6,9 @@ import java.util.HashSet;
 
 /** локально восстанавливаем плоскости по соседям, а не пытаемся полировать выбросы вместе с рельефом. */
 final class PlanarMeshRefine {
-    private static final float MAX_NEIGHBOR_DISTANCE = .105f;
-    private static final float INLIER_DISTANCE = .007f;
-    private static final float MAX_SPIKE_HEIGHT = .065f;
+    private static final float MAX_NEIGHBOR_DISTANCE = .040f;
+    private static final float INLIER_DISTANCE = .0035f;
+    private static final float MAX_SPIKE_HEIGHT = .010f;
     private static final int MAX_NEIGHBORS = 72;
     private static final int RANSAC_TRIALS = 24;
 
@@ -18,8 +18,9 @@ final class PlanarMeshRefine {
         final int count = topology.vertices.size();
         if (count < 12) return;
 
-        // два прохода: сначала сбиваем отдельные пики, затем согласуем оставшийся мелкий рельеф.
-        for (int pass = 0; pass < 2; pass++) {
+        // Один проход только для изолированных небольших выбросов.
+        topology.normals();
+        for (int pass = 0; pass < 1; pass++) {
             if (Thread.currentThread().isInterrupted()) return;
             float[][] candidates = new float[count][];
             for (int i = 0; i < count; i++) {
@@ -31,20 +32,22 @@ final class PlanarMeshRefine {
                 float[] center = topology.vertices.get(i).p;
                 float signed = plane.distance(center);
                 float error = Math.abs(signed);
-                if (error < .0015f || error > MAX_SPIKE_HEIGHT) continue;
+                if (error < .002f || error > MAX_SPIKE_HEIGHT) continue;
                 if (!surrounded(topology, center, neighbors, plane)) continue;
 
-                // выступ, поддержанный несколькими прямыми соседями, вероятнее настоящий, чем случайный пик.
-                if (error > .010f) {
-                    int sameSide = 0;
-                    for (int j : topology.vertices.get(i).adjacent) {
-                        if (Math.abs(plane.distance(topology.vertices.get(j).p) - signed) < .008f) sameSide++;
-                    }
-                    if (sameSide >= 3) continue;
+                // Даже два соседних измерения с согласованным рельефом защищают выступ.
+                MeshPolish.Vertex vertex = topology.vertices.get(i);
+                if (Math.abs(ScanMap.dot(vertex.n, plane.normal)) < .88f) continue;
+                int sameSide = 0, directSupport = 0;
+                for (int j : vertex.adjacent) {
+                    MeshPolish.Vertex neighbor = topology.vertices.get(j);
+                    float h = plane.distance(neighbor.p);
+                    if (Math.abs(ScanMap.dot(vertex.n, neighbor.n)) < .78f) sameSide++;
+                    if (h * signed > 0 && Math.abs(h) >= error * .40f) sameSide++;
+                    if (Math.abs(h) <= INLIER_DISTANCE) directSupport++;
                 }
-
-                float gain = pass == 0 ? .85f : .90f;
-                float move = ScanMap.clamp(signed * gain, -.048f, .048f);
+                if (sameSide >= 2 || directSupport < 3) continue;
+                float move = ScanMap.clamp(signed * .45f, -.003f, .003f);
                 candidates[i] = ScanMap.sub(center, SeamJoin.scale(plane.normal, move));
             }
             // синхронное обновление: иначе результат зависит от порядка обхода хеш-таблицы.
@@ -138,7 +141,7 @@ final class PlanarMeshRefine {
         }
         if (best == null || bestInliers < Math.max(9, (int) Math.ceil(n * .76f))) return null;
         Plane refined = refit(topology, ids, best);
-        if (refined == null || refined.inliers < Math.max(9, (int) Math.ceil(n * .74f)) || refined.rms > .0045f) return null;
+        if (refined == null || refined.inliers < Math.max(9, (int) Math.ceil(n * .74f)) || refined.rms > .0025f) return null;
         return refined;
     }
 
@@ -244,7 +247,7 @@ final class PlanarMeshRefine {
             float[] after = ScanMap.cross(ScanMap.sub(q, p), ScanMap.sub(r, p));
             float beforeArea = ScanMap.norm(original), afterArea = ScanMap.norm(after);
             if (beforeArea < 1e-10f || afterArea < 1e-10f) return false;
-            if (ScanMap.dot(original, after) <= 0 || afterArea < .035f * beforeArea) return false;
+            if (ScanMap.dot(original, after) <= 0 || afterArea < .40f * beforeArea) return false;
         }
         return true;
     }
