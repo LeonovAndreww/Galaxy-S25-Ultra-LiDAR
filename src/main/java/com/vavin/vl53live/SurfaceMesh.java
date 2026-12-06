@@ -75,13 +75,10 @@ final class SurfaceMesh {
         return build(xyz, normals, STEP);
     }
     static float[] build(float[] xyz, float[] normals, float step) {
-        return build(xyz, normals, step, false);
-    }
-    static float[] build(float[] xyz, float[] normals, float step, boolean preview) {
         if (!Float.isFinite(step) || step <STEP || step > .024f) throw new IllegalArgumentException("mesh step");
         if (xyz.length != normals.length || xyz.length % 3 != 0) throw new IllegalArgumentException("surface arrays");
         int n = xyz.length / 3;
-        if (n < 3) return new float[0];
+        if (n < 6) return new float[0];
         float[][] p = new float[n][], normal = new float[n][];
         boolean[] used = new boolean[n];
         HashMap<Long, ArrayList<Integer>> grid = new HashMap<> ();
@@ -110,7 +107,7 @@ final class SurfaceMesh {
                     ArrayList<Integer> bin = grid.get(key(x + dx, y + dy, z + dz));
                     if (bin == null) continue;
                     for (int j: bin) {
-                        if (used[j] || ScanMap.dot(na, normal[j]) < (preview ? .72f : .80f) || ScanMap.dot(normal[seed], normal[j]) < (preview ? .58f : .68f)) continue;
+                        if (used[j] || ScanMap.dot(na, normal[j]) < .82f || ScanMap.dot(normal[seed], normal[j]) < .72f) continue;
                         float[] d = ScanMap.sub(p[j], a);
                         float l = ScanMap.norm(d);
                         if (l > LINK || Math.abs(ScanMap.dot(d, na)) > .009f + l * .13f || Math.abs(ScanMap.dot(d,
@@ -120,11 +117,11 @@ final class SurfaceMesh {
                     }
                 }
             }
-            if (group.size() >= 3) chart(group, p, normal, out, step, preview);
+            if (group.size() >= 6) chart(group, p, normal, out, step);
         }
-        return HoleFill.fill(SeamJoin.join(Arrays.copyOf(out.a, out.n), preview), preview);
+        return HoleFill.fill(SeamJoin.join(Arrays.copyOf(out.a, out.n)));
     }
-    private static void chart(ArrayList<Integer> group, float[][] p, float[][] normals, Builder out, float step, boolean preview) {
+    private static void chart(ArrayList<Integer> group, float[][] p, float[][] normals, Builder out, float step) {
         float[] center = new float[3], n = new float[3];
         for (int i: group) for (int j = 0; j < 3; j++) {
             center[j] += p[i][j] / group.size();
@@ -153,9 +150,9 @@ final class SurfaceMesh {
         }
         ArrayList<V> vertices = new ArrayList<> ();
         for (float[] b: bins.values()) vertices.add(new V(b[0] / b[3], b[1] / b[3], b[2] / b[3], null));
-        if (vertices.size() < 3) return;
+        if (vertices.size() < 6) return;
         vertices.sort(Comparator.comparingDouble((V a) -> a.x).thenComparingDouble(a -> a.y));
-        // Сохраняем измеренную форму: только локальное сглаживание, без притягивания к общей плоскости.
+        // Сначала согласуем шум высоты, затем строим связную сетку без глобального сплющивания рельефа.
         normalizeHeights(vertices);
         for (V a: vertices) {
             a.p = new float[3];
@@ -183,7 +180,7 @@ final class SurfaceMesh {
                 T t = active.get(k);
                 if (t.right < a.x - 1e-10) {
                     active.remove(k);
-                    keep(t, count, vertices, faces, preview);
+                    keep(t, count, vertices, faces);
                 }
                 else if (t.contains(a)) {
                     active.remove(k);
@@ -197,7 +194,7 @@ final class SurfaceMesh {
                 if (t.r2 >= 0) active.add(t);
             }
         }
-        for (T t: active) keep(t, count, vertices, faces, preview);
+        for (T t: active) keep(t, count, vertices, faces);
         // сохраняем только связанные грани, не натягиваем полигоны на большие пустоты.
         HashMap<Long, Integer> edgeOwner = new HashMap<> ();
         int[] parent = new int[faces.size()], size = new int[faces.size()];
@@ -216,7 +213,7 @@ final class SurfaceMesh {
         // нормали с весом по площади дают плавное освещение на общих вершинах.
         float[][] smooth = new float[count][3];
         for (int i = 0; i < faces.size(); i++) {
-            if (size[root(parent, i)] < (preview ? 1 : 2)) continue;
+            if (size[root(parent, i)]< 6) continue;
             T t = faces.get(i);
             float[] norm = ScanMap.cross(ScanMap.sub(vertices.get(t.b).p, vertices.get(t.a).p), ScanMap.sub(vertices.get(t.c).p,
                 vertices.get(t.a).p));
@@ -232,7 +229,7 @@ final class SurfaceMesh {
             shade[i] = .70f + .30f * Math.abs(smooth[i][0] * .36f + smooth[i][1] * .8f + smooth[i][2] * .48f);
         }
         for (int i = 0; i < faces.size(); i++) {
-            if (size[root(parent, i)] < (preview ? 1 : 2)) continue;
+            if (size[root(parent, i)]< 6) continue;
             T t = faces.get(i);
             for (int idx: new int[] {
                 t.a, t.b, t.c
@@ -240,20 +237,12 @@ final class SurfaceMesh {
             ) out.vertex(vertices.get(idx).p, shade[idx]);
         }
     }
-    private static void keep(T t, int count, ArrayList<V> v, ArrayList<T> out, boolean preview) {
-        float maxCircle = preview ? .073f : MAX_CIRCLE, maxEdge = preview ? .118f : MAX_EDGE;
-        if (t.a >= count || t.b >= count || t.c >= count || t.r2 > maxCircle * maxCircle) return;
+    private static void keep(T t, int count, ArrayList<V> v, ArrayList<T> out) {
+        if (t.a >= count || t.b >= count || t.c >= count || t.r2 > MAX_CIRCLE * MAX_CIRCLE) return;
         float[] a = v.get(t.a).p, b = v.get(t.b).p, c = v.get(t.c).p;
-        if (ScanMap.distance(a, b) > maxEdge || ScanMap.distance(a, c) > maxEdge || ScanMap.distance(b, c) > maxEdge) return;
-        // Не натягиваем грань поперёк ступени или двух слоёв в одной проекции.
-        if (!heightCompatible(v.get(t.a), v.get(t.b)) || !heightCompatible(v.get(t.a), v.get(t.c))
-            || !heightCompatible(v.get(t.b), v.get(t.c))) return;
+        if (ScanMap.distance(a, b) > MAX_EDGE || ScanMap.distance(a, c) > MAX_EDGE || ScanMap.distance(b, c) > MAX_EDGE) return;
         if (ScanMap.norm(ScanMap.cross(ScanMap.sub(b, a), ScanMap.sub(c, a))) < 1e-7f) return;
         out.add(t);
-    }
-    private static boolean heightCompatible(V a,V b) {
-        double lateral=Math.hypot(a.x-b.x,a.y-b.y);
-        return Math.abs(a.h-b.h)<=.008+.65*lateral;
     }
     private static int root(int[] p, int i) {
         while (i != p[i]) {
@@ -282,7 +271,47 @@ final class SurfaceMesh {
     }
     /** согласование плоскостей и локальная регрессия без добавления выдуманных точек. */
     private static void normalizeHeights(ArrayList<V> v) {
-        final double radius = .035, cell = .025;
+        double[] global = fitPlane(v);
+        int in = 0, large = 0;
+        double ss = 0;
+        for (V a: v) {
+            double e = Math.abs(a.h - predicted(a, global));
+            if (e <= .016) {
+                in++;
+                ss += e * e;
+            }
+            if (e > .027) large++;
+        }
+        // согласованные отклонения могут быть настоящим рельефом, а не шумом.
+        HashMap<Long, double[]> patches = new HashMap<> ();
+        for (V a: v) {
+            double e = a.h - predicted(a, global);
+            double[] b = patches.computeIfAbsent(xyKey((int) Math.floor(a.x / .055),(int) Math.floor(a.y / .055)),
+                k -> new double[4]);
+            b[0] += e;
+            b[1]++;
+            if (e > .004) b[2]++;
+            if (e < - .004) b[3]++;
+        }
+        boolean relief = false;
+        for (double[] b: patches.values()) if (b[1] >= 3 && Math.abs(b[0] / b[1]) > .006 && Math.max(b[2], b[3]) >= b[1] * .80) {
+            relief = true;
+            break;
+        }
+        // уверенные плоские участки выравниваем сильнее даже при умеренном
+        // шуме отражений; согласованные изгибы и выступы сохраняем.
+        boolean flat = !relief && v.size() >= 12 && in >= v.size() * .82 && large <= v.size() * .08 && Math.sqrt(ss / Math.max(1,
+            in)) <= .012;
+        if (flat) {
+            for (V a: v) {
+                double target = predicted(a, global);
+                double residual=target-a.h;
+                // Полируем шум плоскости, но не убираем выступы величиной с отдельный предмет.
+                if (Math.abs(residual)<=.018) a.h+=ScanMap.clamp((float)(residual*.80),-.009f,.009f);
+            }
+            return;
+        }
+        final double radius = .060, cell = .04;
         HashMap<Long, ArrayList<V>> bins = new HashMap<> ();
         for (V a: v) bins.computeIfAbsent(xyKey((int) Math.floor(a.x / cell),(int) Math.floor(a.y / cell)),
             k -> new ArrayList<> ()).add(a);
@@ -298,7 +327,7 @@ final class SurfaceMesh {
                 if (bin == null) continue;
                 for (V b: bin) {
                     double ux = b.x - a.x, uy = b.y - a.y;
-                    if (b != a && ux * ux + uy * uy <= radius * radius && Math.abs(b.h - a.h) < .012) near.add(b);
+                    if (b != a && ux * ux + uy * uy <= radius * radius && Math.abs(b.h - a.h) < .023) near.add(b);
                 }
             }
             if (near.size() < 5) continue;
@@ -319,7 +348,7 @@ final class SurfaceMesh {
                         dx, dy, 1
                     };
                     double r = b.h - (f[0] * dx + f[1] * dy + f[2]);
-                    double w = Math.exp(- (dx * dx + dy * dy) / (.022 * .022)) * Math.min(1, .007 / Math.max(.0001, Math.abs(r)));
+                    double w = Math.exp(- (dx * dx + dy * dy) / (.038 * .038)) * Math.min(1, .007 / Math.max(.0001, Math.abs(r)));
                     for (int j = 0; j < 3; j++) {
                         for (int k = 0; k < 3; k++) m[j][k] += w * q[j] * q[k];
                         m[j][3] += w * q[j] * b.h;
@@ -333,8 +362,8 @@ final class SurfaceMesh {
             if (!ok || Math.hypot(f[0], f[1]) > .8) continue;
             int agree = 0;
             for (V b: near) if (Math.abs(b.h - (f[0] * (b.x - a.x) + f[1] * (b.y - a.y) + f[2])) < .009) agree++;
-            if (agree < near.size() * .80) continue;
-            result[i] = a.h + ScanMap.clamp((float)(f[2] - a.h) * .35f, -.002f, .002f);
+            if (agree < near.size() * .70) continue;
+            result[i] = a.h + ScanMap.clamp((float)(f[2] - a.h) * .75f, -.007f, .007f);
         }
         for (int i = 0; i < v.size(); i++) v.get(i).h = result[i];
     }
@@ -355,6 +384,39 @@ final class SurfaceMesh {
         }
         for (int j = 0; j < 3; j++) f[j] = m[j][3];
         return Double.isFinite(f[0] + f[1] + f[2]);
+    }
+    private static double[] fitPlane(ArrayList<V> v) {
+        double[] fit = new double[3];
+        for (int it = 0; it < 4; it++) {
+            double[][] a = new double[3][4];
+            for (V p: v) {
+                double[] q = {
+                    p.x, p.y, 1
+                };
+                double r = p.h - (fit[0] * p.x + fit[1] * p.y + fit[2]);
+                double w = it == 0 ? 1: Math.min(1, .004 / Math.max(.0001, Math.abs(r)));
+                for (int j = 0; j < 3; j++) {
+                    for (int k = 0; k < 3; k++) a[j][k] += w * q[j] * q[k];
+                    a[j][3] += w * q[j] * p.h;
+                }
+            }
+            for (int j = 0; j < 3; j++) {
+                int k = j;
+                for (int z = j + 1; z < 3; z++) if (Math.abs(a[z][j]) > Math.abs(a[k][j])) k = z;
+                double[] row = a[k];
+                a[k] = a[j];
+                a[j] = row;
+                if (Math.abs(a[j][j]) < 1e-12) return fit;
+                double d = a[j][j];
+                for (k = j; k < 4; k++) a[j][k] /= d;
+                for (k = 0; k < 3; k++) if (k != j) {
+                    d = a[k][j];
+                    for (int z = j; z < 4; z++) a[k][z] -= d * a[j][z];
+                }
+            }
+            for (int j = 0; j < 3; j++) fit[j] = a[j][3];
+        }
+        return fit;
     }
     /** при перестроении нельзя внезапно потерять большую часть уже построенной поверхности. */
     static double area(float[] mesh) {

@@ -38,8 +38,7 @@ final class SeamJoin {
     static int cell(float x) {
         return (int) Math.floor(x / CELL);
     }
-    static float[] join(float[] mesh) { return join(mesh,false); }
-    static float[] join(float[] mesh, boolean preview) {
+    static float[] join(float[] mesh) {
         Map<String, E> edges = new HashMap<> ();
         for (int i = 0; i < mesh.length; i += 12) {
             float[] a = v(mesh, i), b = v(mesh, i + 4), c = v(mesh, i + 8), n = ScanMap.cross(ScanMap.sub(b, a), ScanMap.sub(c, a));
@@ -63,57 +62,20 @@ final class SeamJoin {
             boundary.add(e);
         }
         ArrayList<Float> extra = new ArrayList<> ();
-        boolean[] joined = new boolean[boundary.size()];
         for (int i = 0; i < boundary.size(); i++) {
             if (Thread.currentThread().isInterrupted()) return mesh;
             E a = boundary.get(i);
             float[] mid = mix(a.a, a.b, .5f);
             int x = cell(mid[0]), y = cell(mid[1]), z = cell(mid[2]);
-            int best=-1; float bestGap=Float.POSITIVE_INFINITY;
             for (int dx = - 1; dx <= 1; dx++) for (int dy = - 1; dy <= 1; dy++) for (int dz = - 1; dz <= 1; dz++) {
                 List<Integer> near = grid.get(key(x + dx, y + dy, z + dz));
                 if (near == null) continue;
-                for (int j: near) if (j > i) {
-                    E b=boundary.get(j);
-                    if (preview && !joined[i] && !joined[j]) {
-                        float gap=parallelGap(a,b);
-                        if (gap<bestGap) {bestGap=gap;best=j;}
-                    }
-                    if (Math.abs(ScanMap.dot(a.n,b.n))<=.78f && !joined[i] && !joined[j]) {
-                        int before=extra.size(); bridge(a,b,extra);
-                        if(extra.size()>before) joined[i]=joined[j]=true;
-                    }
-                }
-            }
-            if(preview && best>=0 && !joined[i] && !joined[best]) {
-                E b=boundary.get(best);
-                boolean reverse=ScanMap.distance(a.a,b.b)+ScanMap.distance(a.b,b.a)<ScanMap.distance(a.a,b.a)+ScanMap.distance(a.b,b.b);
-                float[] c=reverse?b.b:b.a,d=reverse?b.a:b.b;
-                tri(extra,a.a,a.b,d,a.shade);tri(extra,a.a,d,c,b.shade);
-                joined[i]=joined[best]=true;
+                for (int j: near) if (j > i) bridge(a, boundary.get(j), extra);
             }
         }
         float[] out = Arrays.copyOf(mesh, mesh.length + extra.size());
         for (int i = 0; i < extra.size(); i++) out[mesh.length + i] = extra.get(i);
         return out;
-    }
-    private static float parallelGap(E a,E b) {
-        if(Math.abs(ScanMap.dot(a.n,b.n))<.88f) return Float.POSITIVE_INFINITY;
-        float[] ea=ScanMap.sub(a.b,a.a),eb=ScanMap.sub(b.b,b.a);
-        float la=ScanMap.norm(ea),lb=ScanMap.norm(eb);
-        if(la<.003f || lb<.003f || Math.min(la,lb)<.5f*Math.max(la,lb)
-            || Math.abs(ScanMap.dot(ea,eb))/(la*lb)<.82f) return Float.POSITIVE_INFINITY;
-        float[] ma=mix(a.a,a.b,.5f),mb=mix(b.a,b.b,.5f),gap=ScanMap.sub(mb,ma);
-        float distance=ScanMap.norm(gap);
-        if(distance<.001f || distance>.020f || Math.abs(ScanMap.dot(gap,a.n))>.007f
-            || Math.abs(ScanMap.dot(gap,b.n))>.007f || Math.abs(ScanMap.dot(gap,ea))/la>distance*.5f)
-            return Float.POSITIVE_INFINITY;
-        if(ScanMap.dot(gap,ScanMap.sub(a.inside,ma))>=-1e-7f
-            || ScanMap.dot(gap,ScanMap.sub(b.inside,mb))<=1e-7f) return Float.POSITIVE_INFINITY;
-        boolean reverse=ScanMap.distance(a.a,b.b)+ScanMap.distance(a.b,b.a)<ScanMap.distance(a.a,b.a)+ScanMap.distance(a.b,b.b);
-        float[] c=reverse?b.b:b.a,d=reverse?b.a:b.b;
-        if(Math.max(ScanMap.distance(a.a,c),ScanMap.distance(a.b,d))>.025f) return Float.POSITIVE_INFINITY;
-        return distance;
     }
     private static void bridge(E a, E b, List<Float> out) {
         float dot = ScanMap.dot(a.n, b.n);

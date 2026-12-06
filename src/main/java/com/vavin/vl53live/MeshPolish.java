@@ -61,17 +61,42 @@ final class MeshPolish {
             }
         }
     }
+    private static boolean safeFace(Topology t,float[][] next,int i) {
+        int a=t.index[i],b=t.index[i+1],c=t.index[i+2];
+        float[] old=t.faceNormal(i);
+        float len=ScanMap.norm(old);
+        if(len<=1e-10f) return true;
+        float[] now=ScanMap.cross(ScanMap.sub(next[b],next[a]),ScanMap.sub(next[c],next[a]));
+        return ScanMap.dot(old,now)>=.25f*len*len && ScanMap.norm(now)>=.25f*len;
+    }
+    private static void protect(Topology t,float[][] next) {
+        ArrayDeque<Integer> queue=new ArrayDeque<>();
+        boolean[] queued=new boolean[t.index.length/3];
+        for(int i=0;i<t.index.length;i+=3) if(!safeFace(t,next,i)) {
+            queue.add(i);queued[i/3]=true;
+        }
+        while(!queue.isEmpty()) {
+            int i=queue.removeFirst();queued[i/3]=false;
+            if(safeFace(t,next,i)) continue;
+            for(int j=0;j<3;j++) {
+                int k=t.index[i+j];Vertex v=t.vertices.get(k);
+                if(next[k]==v.p) continue;
+                next[k]=v.p;
+                for(int face:v.faces) if(!queued[face/3]) {queue.add(face);queued[face/3]=true;}
+            }
+        }
+    }
     static float[] smooth(float[] mesh) {
         return smooth(mesh, 6);
     }
-    /** Ограниченное двустороннее сглаживание с сохранением рельефа. */
+    /** Двустороннее сглаживание шума с ограничением накопленного смещения. */
     static float[] smooth(float[] mesh, int passes) {
         if (mesh.length == 0) return mesh;
         if (passes < 0 || passes > 12) throw new IllegalArgumentException("polish passes");
         Topology t = new Topology(mesh);
         int n = t.vertices.size();
-        float overallLimit = passes >= 9 ? .004f: .003f;
-        double heightSigma = .008, strength = passes >= 9 ? .38: .45;
+        float overallLimit = passes >= 9 ? .010f: .008f;
+        double heightSigma = passes >= 9 ? .019: .018, strength = passes >= 9 ? .72: .68;
         // двустороннее сглаживание вдоль нормали без стягивания поверхности по касательной.
         for (int pass = 0; pass < passes; pass++) {
             if (Thread.currentThread().isInterrupted()) return mesh;
@@ -86,40 +111,22 @@ final class MeshPolish {
                     float len = ScanMap.norm(d);
                     if (len < 1e-6f) continue;
                     double cos = Math.abs(ScanMap.dot(v.n, b.n));
-                    if (cos < .82 || len > .050f) continue;
-                    double h = ScanMap.dot(d, v.n), weight = Math.exp(- len * len / (2 * .025 * .025) - h * h / (2 * heightSigma
-                        * heightSigma)) * Math.pow(cos, 6) / Math.max(.008, len);
+                    if (cos < .62) continue;
+                    double h = ScanMap.dot(d, v.n), weight = Math.exp(- len * len / (2 * .045 * .045) - h * h / (2 * heightSigma
+                        * heightSigma)) * Math.pow(cos, 3) / Math.max(.008, len);
                     s += weight * h;
                     w += weight;
                 }
-                float move = w > 0 ?(float) Math.max(- .0015, Math.min(.0015, strength * s / w)): 0;
+                float move = w > 0 ?(float) Math.max(- .003, Math.min(.003, strength * s / w)): 0;
                 float[] p = ScanMap.sum(v.p, SeamJoin.scale(v.n, move));
                 float[] delta = ScanMap.sub(p, v.original);
                 float l = ScanMap.norm(delta);
                 if (l > overallLimit) p = ScanMap.sum(v.original, SeamJoin.scale(delta, overallLimit / l));
                 next[i] = p;
             }
-            // отбрасываем смещение, если оно перевернёт или схлопнет треугольник.
-            boolean[] lock = new boolean[n];
-            for (int i = 0; i < t.index.length; i += 3) {
-                int a = t.index[i], b = t.index[i + 1], c = t.index[i + 2];
-                float[] old = t.faceNormal(i), now = ScanMap.cross(ScanMap.sub(next[b], next[a]), ScanMap.sub(next[c], next[a]));
-                float len = ScanMap.norm(old);
-                if (len > 1e-10f && (ScanMap.dot(old, now) < .25f * len * len || ScanMap.norm(now) < .25f * len)) lock[a] = lock[b]
-                    = lock[c] = true;
-            }
-            for (int i = 0; i < n; i++) if (lock[i]) next[i] = t.vertices.get(i).p;
-            boolean safe = true;
-            for (int i = 0; i < t.index.length; i += 3) {
-                float[] old = t.faceNormal(i), now = ScanMap.cross(ScanMap.sub(next[t.index[i + 1]], next[t.index[i]]),
-                    ScanMap.sub(next[t.index[i + 2]], next[t.index[i]]));
-                float len = ScanMap.norm(old);
-                if (len > 1e-10f && ScanMap.dot(old, now) < .25f * len * len) {
-                    safe = false;
-                    break;
-                }
-            }
-            if (safe) for (int i = 0; i < n; i++) t.vertices.get(i).p = next[i];
+            // Плохая грань блокирует только свои вершины, а не сглаживание всей модели.
+            protect(t,next);
+            for (int i=0;i<n;i++) t.vertices.get(i).p=next[i];
         }
         // финальная обработка ищет устойчивые локальные плоскости вокруг выбросов.
         // обычный bilateral-фильтр бережёт отдельные горы как «детали» — исправляем эту любезность.

@@ -98,27 +98,7 @@ final class DepthQuality {
                 continue;
             }
             float r = Math.abs(ScanMap.dot(ScanMap.sub(p, bestOrigin), best));
-            if (r > tol) {
-                // A coherent small foreground feature can disagree with the surrounding table plane.
-                // Fit a normal through the actual sample and two nearby, similar-range samples.
-                float[] localNormal=null; float bestScore=0;
-                for(int a=0;a<n;a++) for(int b=a+1;b<n;b++) {
-                    float[] u=ScanMap.sub(neighbours[a],p),v=ScanMap.sub(neighbours[b],p);
-                    if(ScanMap.norm(u)>pitch*1.65f || ScanMap.norm(v)>pitch*1.65f
-                        || Math.abs(ScanMap.norm(neighbours[a])-range)>Math.max(.018f,range*.06f)
-                        || Math.abs(ScanMap.norm(neighbours[b])-range)>Math.max(.018f,range*.06f)) continue;
-                    float[] normal=ScanMap.cross(u,v); float area=ScanMap.norm(normal);
-                    if(area<pitch*pitch*.15f || !ScanMap.normalize(normal)) continue;
-                    if(ScanMap.dot(normal,p)>0) for(int j=0;j<3;j++) normal[j]=-normal[j];
-                    float facing=-ScanMap.dot(normal,p)/range;
-                    if(facing<.50f) continue;
-                    float score=facing*area;
-                    if(score>bestScore) {bestScore=score;localNormal=normal;}
-                }
-                if(localNormal==null) continue;
-                points[i]=p;normals[i]=localNormal;valid++;error+=tol;
-                continue;
-            }
+            if (r > tol) continue;
             if (ScanMap.dot(best, p) > 0) for (int j = 0; j < 3; j++) best[j] = - best[j];
             // измерения под скользящим углом слишком ненадёжны для детализации.
             if (- ScanMap.dot(best, p) / range < .38f) continue;

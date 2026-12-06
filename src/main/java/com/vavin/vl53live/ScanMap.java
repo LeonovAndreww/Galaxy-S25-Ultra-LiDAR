@@ -228,22 +228,6 @@ final class ScanMap {
         }
         return best;
     }
-    private boolean redundantLayer(float[] p,float[] n) {
-        int x=cell(p[0]),y=cell(p[1]),z=cell(p[2]),support=0;
-        float min=Float.POSITIVE_INFINITY,max=Float.NEGATIVE_INFINITY;
-        for(int dx=-2;dx<=2;dx++) for(int dy=-2;dy<=2;dy++) for(int dz=-2;dz<=2;dz++) {
-            ArrayList<Point> list=grid.get(packed(x+dx,y+dy,z+dz));
-            if(list==null) continue;
-            for(Point a:list) {
-                if(!a.confirmed || dot(a.n,n)<.90f) continue;
-                float[] d=sub(p,a.p);float h=dot(d,a.n),l=Math.max(0,dot(d,d)-h*h);
-                // Only near-parallel duplicate surfaces, not new foreground relief or edges.
-                if(h>-.009f || h<-.035f || l>.025f*.025f) continue;
-                support++;min=Math.min(min,h);max=Math.max(max,h);
-            }
-        }
-        return support>=3 && max-min<=.010f;
-    }
     private boolean occupied(float[] p, float radius) {
         int x = cell(p[0]), y = cell(p[1]), z = cell(p[2]);
         float r2 = radius * radius;
@@ -433,13 +417,11 @@ final class ScanMap {
         for (int i = 0; i < 64; i++) {
             if (world[i] == null) continue;
             float[] p = world[i], n = normals[i];
-            float planeTol = clamp(.006f + Math.max(0, f.mm[i] * .001f - .2f) * .018f, .006f, .016f);
-            if (redundantLayer(p,n)) { rejected++; continue; }
-            Point old = find(p, n, tangentRadius, planeTol, true);
-            if (old == null) old = find(p, n, tangentRadius, planeTol, false);
+            float planeTol = clamp(.010f + Math.max(0, f.mm[i] * .001f - .2f) * .04f, .010f, .030f);
+            Point old = find(p, n, tangentRadius, planeTol, false);
             // каждая зона tof участвует в физическом кадре только один раз;
             // расширенный поиск не должен склеивать соседние зоны в один surfel.
-            if (old != null && old.last == serial) { rejected++; continue; }
+            if (old != null && old.last == serial) old = null;
             if (old != null) {
                 float residual = Math.abs(dot(sub(p, old.p), old.n));
                 long previousBucket = bucket(old.p);
@@ -452,7 +434,7 @@ final class ScanMap {
                 merged++;
                 accepted++;
             }
-            else if (find(p, n, .012f, .008f, true) != null) {
+            else if (find(p, n, .015f, .055f, true) != null) {
                 rejected++;
             }
             // повторное измерение противоречит уже подтверждённой поверхности.
@@ -491,7 +473,7 @@ final class ScanMap {
         float[] path = new float[poses.size() * 3];
         int i = 0;
         for (ArrayList<Point> list: grid.values()) for (Point p: list) {
-            if (!p.confirmed && (!provisional || redundantLayer(p.p,p.n))) continue;
+            if (!provisional && !p.confirmed) continue;
             if (i >= n) break;
             System.arraycopy(p.p, 0, xyz, i * 3, 3);
             System.arraycopy(p.n, 0, normal, i * 3, 3);

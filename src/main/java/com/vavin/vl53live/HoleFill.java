@@ -21,8 +21,7 @@ final class HoleFill {
             shade = s;
         }
     }
-    static float[] fill(float[] mesh) { return fill(mesh,false); }
-    static float[] fill(float[] mesh, boolean preview) {
+    static float[] fill(float[] mesh) {
         Map<String, Edge> all = new HashMap<> ();
         for (int i = 0; i < mesh.length; i += 12) {
             float[][] p = {
@@ -63,14 +62,13 @@ final class HoleFill {
                 if (adjacent == null || adjacent.size() != 2) break;
                 e = adjacent.get(0) == e ? adjacent.get(1): adjacent.get(0);
             }
-            if (closed && loop.size() >= 3 && loop.size() <= (preview ? 24 : 16)) cap(loop, extra, preview);
+            if (closed && loop.size() >= 3 && loop.size() <= 16) cap(loop, extra);
         }
         float[] out = Arrays.copyOf(mesh, mesh.length + extra.size());
         for (int i = 0; i < extra.size(); i++) out[mesh.length + i] = extra.get(i);
         return out;
     }
-    private static void cap(List<Edge> loop, List<Float> out, boolean preview) {
-        float diameter=preview ? .075f : MAX_DIAMETER;
+    private static void cap(List<Edge> loop, List<Float> out) {
         float[] center = new float[3], n = loop.get(0).n;
         float shade = 0;
         for (Edge e: loop) {
@@ -78,8 +76,8 @@ final class HoleFill {
             shade += e.shade / loop.size();
         }
         for (Edge e: loop) {
-            if (Math.abs(ScanMap.dot(n, e.n)) < (preview ? .82f : .94f) || Math.abs(ScanMap.dot(ScanMap.sub(e.p, center),
-                n)) > (preview ? .010f : .005f) || ScanMap.distance(e.p, center) > diameter / 2 || ScanMap.distance(e.q, center) > diameter
+            if (Math.abs(ScanMap.dot(n, e.n)) < .94f || Math.abs(ScanMap.dot(ScanMap.sub(e.p, center),
+                n)) > .005f || ScanMap.distance(e.p, center) > MAX_DIAMETER / 2 || ScanMap.distance(e.q, center) > MAX_DIAMETER
                 / 2) return;
             float[] edge = ScanMap.sub(e.q, e.p), toCenter = ScanMap.sub(center, e.p), toInside = ScanMap.sub(e.inside, e.p);
             float len = ScanMap.dot(edge, edge);
