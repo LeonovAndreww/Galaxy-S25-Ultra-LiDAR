@@ -121,28 +121,57 @@ public final class MainActivity extends Activity {
     private volatile int attemptedScan = - 1, attemptedFrames = - 1;
     private volatile boolean attemptedFinal;
     private static final class MeshData {
-        final int scan, frames, count;
+        final int scan, frames, count, confirmed;
         final boolean finalQuality, rapid;
         final double area;
         final FloatBuffer vertices, coverageValues;
-        final float[] correction, data;
+        final float[] correction,data,referenceMesh,referencePoints,referenceNormals,coverageArray;
         volatile PhotoMesh.Baked photo;
-        MeshData(int scan, ScanMap.Snapshot s, boolean finalQuality, boolean fastScan,
+        MeshData(int scan, ScanMap.Snapshot s, boolean finalQuality, boolean fastScan,MeshData previous,
                 java.util.function.UnaryOperator<float[]> assist) {
             this.scan = scan;
             frames = s.frames;
+            confirmed=s.confirmed;
             this.finalQuality = finalQuality;
             this.rapid = fastScan;
             correction = s.bias;
-            float step = finalQuality || !fastScan ? SurfaceMesh.STEP: MeshUpdatePolicy.previewStep(s.xyz.length / 3);
-            float[] raw = SurfaceMesh.build(s.xyz, s.normals, step);
-            float[] polished = MeshPolish.smooth(raw, finalQuality ? 9: fastScan ? 4: 6);
-            data = assist == null ? polished : assist.apply(polished);
+            boolean refine=!finalQuality && previous!=null && previous.scan==scan && !previous.finalQuality
+                && previous.count>0 && previous.rapid==fastScan && previous.referencePoints.length>=36
+                && !SurfaceRefinement.hasExpansion(previous.referencePoints,previous.referenceNormals,s);
+            float[] polished,coverageFloor=null;
+            if(refine) {
+                polished=SurfaceRefinement.refine(previous.data,previous.referenceMesh,s);
+                referenceMesh=previous.referenceMesh;
+                referencePoints=previous.referencePoints;
+                referenceNormals=previous.referenceNormals;
+            } else {
+                float step=finalQuality || !fastScan ? SurfaceMesh.STEP:MeshUpdatePolicy.previewStep(s.xyz.length/3);
+                // After bootstrap, triangulate only confirmed measurements. Pending samples
+                // cannot insert a second, red layer into an established surface.
+                int points=s.confirmed>=12?s.confirmed:s.xyz.length/3;
+                float[] xyz=java.util.Arrays.copyOf(s.xyz,points*3),normals=java.util.Arrays.copyOf(s.normals,points*3);
+                polished=MeshPolish.smooth(SurfaceMesh.build(xyz,normals,step),finalQuality?12:8);
+                if(!finalQuality && previous!=null && previous.scan==scan && !previous.finalQuality
+                    && previous.referencePoints.length>=36 && previous.count>0) {
+                    SurfaceRefinement.Transfer transfer=SurfaceRefinement.preserveExpansion(polished,previous.data,previous.coverageArray);
+                    polished=transfer.mesh;
+                    coverageFloor=transfer.coverage;
+                }
+                referenceMesh=polished;
+                referencePoints=java.util.Arrays.copyOf(s.xyz,s.confirmed*3);
+                referenceNormals=java.util.Arrays.copyOf(s.normals,s.confirmed*3);
+            }
+            data=assist==null?polished:assist.apply(polished);
             count = data.length / SurfaceMesh.STRIDE;
             area = SurfaceMesh.area(data);
             vertices = ByteBuffer.allocateDirect(Math.max(4, data.length * 4)).order(ByteOrder.nativeOrder()).asFloatBuffer();
             vertices.put(data).flip();
-            coverageValues = finalQuality ? null: buffer(CoverageProjector.project(data, s.xyz, s.normals, s.coverage));
+            coverageArray=finalQuality?null:CoverageProjector.project(data,s.xyz,s.normals,s.coverage);
+            if(refine && previous.coverageArray!=null && previous.coverageArray.length==coverageArray.length)
+                for(int i=0;i<coverageArray.length;i++) coverageArray[i]=Math.max(coverageArray[i],previous.coverageArray[i]);
+            if(coverageArray!=null && coverageFloor!=null && coverageFloor.length==coverageArray.length)
+                for(int i=0;i<coverageArray.length;i++) coverageArray[i]=Math.max(coverageArray[i],coverageFloor[i]);
+            coverageValues=coverageArray==null?null:buffer(coverageArray);
         }
     }
     private GLSurfaceView gl;
@@ -183,7 +212,7 @@ public final class MainActivity extends Activity {
                         ScanMap.Snapshot snap = map.snapshot(!highQuality);
                         builtFrames = snap.frames;
                         if (scanId != id) return;
-                        MeshData made = new MeshData(id, snap, highQuality, rapid,
+                        MeshData made = new MeshData(id,snap,highQuality,rapid,meshData,
                             highQuality && neuralAssist ? mesh -> assistMesh(id, mesh, snap) : null);
                         if (scanId == id) {
                             MeshData prior = meshData;
@@ -326,7 +355,7 @@ public final class MainActivity extends Activity {
         LinearLayout actions = new LinearLayout(this);
         actions.setGravity(Gravity.CENTER_VERTICAL);
         // только легенда качества: счётчики и лишние кнопки здесь ни к чему.
-        qualityLegend = label("●    ●    ●    ●    ●     5 проходов - участок готов", 11, 0xffdddddd);
+        qualityLegend = label("●    ●    ●     3 наблюдения - участок готов", 11, 0xffdddddd);
         android.text.SpannableString dots = new android.text.SpannableString(qualityLegend.getText());
         int[] colors = {
             0xfff04437, 0xffff8c26, 0xffffca22, 0xffa4dc35, 0xff29df62
@@ -489,9 +518,9 @@ public final class MainActivity extends Activity {
             return;
         }
         String message = state.patches == 0 ? "Нет подтверждённых измерений. Продолжить сканирование?": "Подтверждено "
-            + state.percentage() + "% участков. Зелёный цвет означает 5 отдельных проходов. "
+            + state.percentage() + "% участков. Зелёный цвет означает 3 согласованных наблюдения с разных положений. "
             + "Повторно проведи телефоном над красными и жёлтыми областями, меняя направление или ракурс. "
-            + "Рекомендуется не менее 85% зелёной поверхности. Завершить сейчас?";
+            + "Рекомендуется не менее 80% зелёной поверхности. Завершить сейчас?";
         new android.app.AlertDialog.Builder(this).setTitle("Недостаточно данных").setMessage(message).setNegativeButton("Продолжить",(d, w) -> {
         }
         ).setPositiveButton("Завершить всё равно",(d, w) -> finishScan()).show();

@@ -47,8 +47,70 @@ public final class SurfaceRegression {
             new float[]{0,0,1,0,0,1,0,0,1},new float[]{1,1,1});
         require(confidence[0]==confidence[3] && confidence[2]==confidence[4],"shared vertices must have identical coverage");
     }
+    private static ScanMap.Snapshot snapshot(float[] points,float[] normals) {
+        int n=points.length/3;
+        return new ScanMap.Snapshot(points,normals,new float[0],new float[n],1,0,null,0,0,0,0,0,new float[3],n);
+    }
+    private static void incremental() {
+        float[] points=new float[9*9*3],normals=new float[points.length];
+        int k=0;
+        for(int y=-4;y<=4;y++) for(int x=-4;x<=4;x++) {
+            points[k]=x*.01f;points[k+1]=y*.01f;points[k+2]=.006f;normals[k+2]=1;k+=3;
+        }
+        float[] original=points.clone();
+        for(int i=2;i<original.length;i+=3) original[i]=0;
+        ScanMap.Snapshot current=snapshot(points,normals);
+        require(!SurfaceRefinement.hasExpansion(original,normals,current),"small depth shift is refinement, not expansion");
+        float[] mesh={-.02f,-.02f,0,1,.02f,-.02f,0,1,.02f,.02f,0,1,
+                      -.02f,-.02f,0,1,.02f,.02f,0,1,-.02f,.02f,0,1};
+        float[] result=SurfaceRefinement.refine(mesh,mesh,current);
+        require(result.length==mesh.length,"topology must be unchanged");
+        require(result[2]>0 && result[2]<=.00151f,"bounded correction toward measurements");
+        require(Math.abs(result[2]-result[14])<1e-6f,"shared vertex remains welded");
+        float[] newPoints=java.util.Arrays.copyOf(points,points.length+18);
+        float[] newNormals=java.util.Arrays.copyOf(normals,normals.length+18);
+        for(int i=0;i<6;i++) {
+            int j=points.length+i*3;
+            newPoints[j]=.15f+(i%3)*.015f;newPoints[j+1]=(i/3)*.015f;
+            newPoints[j+2]=.006f;newNormals[j+2]=1;
+        }
+        require(SurfaceRefinement.hasExpansion(original,normals,snapshot(newPoints,newNormals)),"new region requires triangulation");
+        float[] shifted=mesh.clone();
+        for(int i=2;i<shifted.length;i+=4) shifted[i]=.010f;
+        SurfaceRefinement.Transfer transfer=SurfaceRefinement.preserveExpansion(shifted,mesh,new float[]{1,1,1,1,1,1});
+        require(transfer.mesh[2]<.002f && transfer.coverage[0]>=.95f,"expansion must preserve established geometry and coverage");
+        CoverageMap coverage=new CoverageMap();
+        float[] p={0,0,0},n={0,0,1};
+        for(int i=0;i<3;i++) coverage.record(p,n,new float[]{i*.03f,0,.4f},1L+i*300_000_000L,i*.03f,.008f);
+        require(coverage.confidence(p,n)>=.95f,"three distinct observations suffice");
+        coverage.record(p,n,new float[]{.08f,0,.4f},1_200_000_001L,.08f,.021f);
+        require(coverage.confidence(p,n)>=.95f,"green must not regress");
+    }
+    private static void planarRescan() {
+        float[] mesh=new float[4*4*24];
+        int at=0;
+        for(int y=0;y<4;y++) for(int x=0;x<4;x++) {
+            int[][] triangle={{0,0},{1,0},{1,1},{0,0},{1,1},{0,1}};
+            for(int[] d:triangle) {
+                mesh[at++]=(x+d[0]-2)*.02f;mesh[at++]=(y+d[1]-2)*.02f;
+                mesh[at++]=0;mesh[at++]=1;
+            }
+        }
+        float[] points=new float[17*17*3],normals=new float[points.length];
+        int k=0;
+        for(int y=-8;y<=8;y++) for(int x=-8;x<=8;x++) {
+            points[k]=x*.007f;points[k+1]=y*.007f;
+            points[k+2]=x<0?-.006f:.006f;normals[k+2]=1;k+=3;
+        }
+        ScanMap.Snapshot s=snapshot(points,normals);
+        float[] current=mesh;
+        for(int i=0;i<12;i++) current=SurfaceRefinement.refine(current,mesh,s);
+        float min=Float.POSITIVE_INFINITY,max=Float.NEGATIVE_INFINITY;
+        for(int i=2;i<current.length;i+=4) {min=Math.min(min,current[i]);max=Math.max(max,current[i]);}
+        require(max-min<.0001f,"repeated uneven measurements must not corrugate a planar patch");
+    }
     public static void main(String[] args) {
-        foreground();coverage();
+        foreground();coverage();incremental();planarRescan();
         System.out.println("Surface regression checks passed");
     }
 }

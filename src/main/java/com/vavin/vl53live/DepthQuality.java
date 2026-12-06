@@ -148,9 +148,14 @@ final class DepthQuality {
             }
             if (nr >= 3) {
                 Arrays.sort(residuals, 0, nr);
-                float shift = ScanMap.clamp(residuals[nr / 2], - .003f, .003f);
+                float median=residuals[nr/2],sum=0,weight=0;
+                for(int j=0;j<nr;j++) {
+                    float w=Math.min(1,.006f/Math.max(.0001f,Math.abs(residuals[j]-median)));
+                    sum+=w*residuals[j];weight+=w;
+                }
+                float shift=ScanMap.clamp(sum/weight,-.012f,.012f);
                 p = p.clone();
-                for (int j = 0; j < 3; j++) p[j] += best[j] * shift * .65f;
+                for (int j = 0; j < 3; j++) p[j] += best[j] * shift * .85f;
             }
             points[i] = p;
             normals[i] = best;

@@ -6,9 +6,9 @@ import java.util.HashSet;
 
 /** локально восстанавливаем плоскости по соседям, а не пытаемся полировать выбросы вместе с рельефом. */
 final class PlanarMeshRefine {
-    private static final float MAX_NEIGHBOR_DISTANCE = .040f;
-    private static final float INLIER_DISTANCE = .0035f;
-    private static final float MAX_SPIKE_HEIGHT = .010f;
+    private static final float MAX_NEIGHBOR_DISTANCE = .065f;
+    private static final float INLIER_DISTANCE = .006f;
+    private static final float MAX_SPIKE_HEIGHT = .035f;
     private static final int MAX_NEIGHBORS = 72;
     private static final int RANSAC_TRIALS = 24;
 
@@ -37,7 +37,7 @@ final class PlanarMeshRefine {
 
                 // Даже два соседних измерения с согласованным рельефом защищают выступ.
                 MeshPolish.Vertex vertex = topology.vertices.get(i);
-                if (Math.abs(ScanMap.dot(vertex.n, plane.normal)) < .88f) continue;
+                if (Math.abs(ScanMap.dot(vertex.n, plane.normal)) < .60f) continue;
                 int sameSide = 0, directSupport = 0;
                 for (int j : vertex.adjacent) {
                     MeshPolish.Vertex neighbor = topology.vertices.get(j);
@@ -46,8 +46,8 @@ final class PlanarMeshRefine {
                     if (h * signed > 0 && Math.abs(h) >= error * .40f) sameSide++;
                     if (Math.abs(h) <= INLIER_DISTANCE) directSupport++;
                 }
-                if (sameSide >= 2 || directSupport < 3) continue;
-                float move = ScanMap.clamp(signed * .45f, -.003f, .003f);
+                if (sameSide >= 3 || directSupport < 3) continue;
+                float move = ScanMap.clamp(signed * .80f, -.020f, .020f);
                 candidates[i] = ScanMap.sub(center, SeamJoin.scale(plane.normal, move));
             }
             // синхронное обновление: иначе результат зависит от порядка обхода хеш-таблицы.

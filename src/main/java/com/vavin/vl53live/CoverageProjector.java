@@ -44,14 +44,14 @@ final class CoverageProjector {
                     float h=0;
                     if(normals!=null) {
                         float agreement=Math.abs(normals[j]*vertex.n[0]+normals[j+1]*vertex.n[1]+normals[j+2]*vertex.n[2]);
-                        if(agreement<.60f) continue;
+                        if(agreement<.50f) continue;
                         h=a*normals[j]+b*normals[j+1]+c*normals[j+2];
-                        if(Math.abs(h)>.020f) continue;
+                        if(Math.abs(h)>.025f) continue;
                     }
                     float tangent=Math.max(0,d2-h*h);
                     float score=tangent+4*h*h;
                     bestAny=Math.min(bestAny,score);
-                    if(confidence[idx]>=.95f && tangent<=.040f*.040f && Math.abs(h)<=.014f)
+                    if(confidence[idx]>=.95f && tangent<=.050f*.050f && Math.abs(h)<=.019f)
                         bestGreen=Math.min(bestGreen,score);
                     for(int t=0;t<3;t++) if(score<nearest[t]) {
                         for(int q=2;q>t;q--) {nearest[q]=nearest[q-1];grades[q]=grades[q-1];}
@@ -65,9 +65,26 @@ final class CoverageProjector {
             }
             // Stable, compatible physical support wins over a nearby fresh measurement,
             // but never across a depth discontinuity.
-            values[i]=bestGreen<Float.POSITIVE_INFINITY && bestGreen<=bestAny+.0012f?1:
+            values[i]=bestGreen<Float.POSITIVE_INFINITY && bestGreen<=bestAny+.0020f?1:
                 weights>0?ScanMap.clamp(sum/weights,0,1):0;
         }
+        // Remove isolated red speckles inside a measured, continuous green neighbourhood.
+        float[] stableValues=values.clone();
+        for(int i=0;i<values.length;i++) {
+            if(values[i]>=.95f) continue;
+            MeshPolish.Vertex v=topology.vertices.get(i);
+            int compatible=0,green=0;
+            for(int j:v.adjacent) {
+                MeshPolish.Vertex b=topology.vertices.get(j);
+                float[] d=ScanMap.sub(b.p,v.p);
+                if(ScanMap.norm(d)>.045f || Math.abs(ScanMap.dot(v.n,b.n))<.80f || Math.abs(ScanMap.dot(d,v.n))>.012f) continue;
+                compatible++;
+                if(values[j]>=.95f) green++;
+            }
+            // Interpolate within an observed patch, without counting an additional scan pass.
+            if(green>=3 && green==compatible) stableValues[i]=1f;
+        }
+        values=stableValues;
         float[] result=new float[topology.index.length];
         for(int i=0;i<result.length;i++) result[i]=values[topology.index[i]];
         return result;

@@ -69,7 +69,7 @@ final class MeshPolish {
         float[] now=ScanMap.cross(ScanMap.sub(next[b],next[a]),ScanMap.sub(next[c],next[a]));
         return ScanMap.dot(old,now)>=.25f*len*len && ScanMap.norm(now)>=.25f*len;
     }
-    private static void protect(Topology t,float[][] next) {
+    static void protect(Topology t,float[][] next) {
         ArrayDeque<Integer> queue=new ArrayDeque<>();
         boolean[] queued=new boolean[t.index.length/3];
         for(int i=0;i<t.index.length;i+=3) if(!safeFace(t,next,i)) {
@@ -95,8 +95,8 @@ final class MeshPolish {
         if (passes < 0 || passes > 12) throw new IllegalArgumentException("polish passes");
         Topology t = new Topology(mesh);
         int n = t.vertices.size();
-        float overallLimit = passes >= 9 ? .010f: .008f;
-        double heightSigma = passes >= 9 ? .019: .018, strength = passes >= 9 ? .72: .68;
+        float overallLimit = passes >= 9 ? .022f: .018f;
+        double heightSigma = passes >= 9 ? .034: .030, strength = passes >= 9 ? .88: .84;
         // двустороннее сглаживание вдоль нормали без стягивания поверхности по касательной.
         for (int pass = 0; pass < passes; pass++) {
             if (Thread.currentThread().isInterrupted()) return mesh;
@@ -111,13 +111,13 @@ final class MeshPolish {
                     float len = ScanMap.norm(d);
                     if (len < 1e-6f) continue;
                     double cos = Math.abs(ScanMap.dot(v.n, b.n));
-                    if (cos < .62) continue;
-                    double h = ScanMap.dot(d, v.n), weight = Math.exp(- len * len / (2 * .045 * .045) - h * h / (2 * heightSigma
+                    if (cos < .48) continue;
+                    double h = ScanMap.dot(d, v.n), weight = Math.exp(- len * len / (2 * .060 * .060) - h * h / (2 * heightSigma
                         * heightSigma)) * Math.pow(cos, 3) / Math.max(.008, len);
                     s += weight * h;
                     w += weight;
                 }
-                float move = w > 0 ?(float) Math.max(- .003, Math.min(.003, strength * s / w)): 0;
+                float move = w > 0 ?(float) Math.max(- .005, Math.min(.005, strength * s / w)): 0;
                 float[] p = ScanMap.sum(v.p, SeamJoin.scale(v.n, move));
                 float[] delta = ScanMap.sub(p, v.original);
                 float l = ScanMap.norm(delta);

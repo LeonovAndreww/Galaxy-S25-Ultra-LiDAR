@@ -7,13 +7,13 @@ import java.util.HashMap;
 
 // качество растёт от независимых проходов, а не от количества одинаковых кадров.
 final class CoverageMap {
-    static final int REQUIRED_PASSES = 5;
+    static final int REQUIRED_PASSES = 3;
     static final float CELL = .035f;
-    static final float MIN_TRAVEL_M = .12f;
-    static final long MIN_GAP_NS = 650_000_000L;
-    static final long MIN_PASS_INTERVAL_NS = 700_000_000L;
-    private static final float MAX_ASSOCIATION_M = .034f;
-    private static final float MAX_PLANE_ERROR_M = .013f;
+    static final float MIN_TRAVEL_M = .025f;
+    static final long MIN_GAP_NS = 300_000_000L;
+    static final long MIN_PASS_INTERVAL_NS = 250_000_000L;
+    private static final float MAX_ASSOCIATION_M = .045f;
+    private static final float MAX_PLANE_ERROR_M = .022f;
     private static final int MAX_PATCHES = 60000;
     static final class Patch {
         final float[] p, n;
@@ -31,11 +31,11 @@ final class CoverageMap {
         float confidence() {
             float c = (passes - 1f) / (REQUIRED_PASSES - 1f);
             // геометрически несогласованные измерения не должны притворяться надёжной зелёной областью.
-            if (passes < REQUIRED_PASSES && lastResidual > .010f) c *= Math.max(.35f, .010f / lastResidual);
+            // Accepted independent observations are cumulative; later noise cannot reset coverage.
             return ScanMap.clamp(c, 0, 1);
         }
         void observe(float[] camera, long ns, float travel, float residual) {
-            if (lastSeenNs == ns || !Float.isFinite(residual) || Math.abs(residual) > MAX_PLANE_ERROR_M) return;
+            if (lastSeenNs >= ns || !Float.isFinite(residual) || Math.abs(residual) > MAX_PLANE_ERROR_M) return;
             // несколько зон из одного пакета считаем одним наблюдением.
             long gap = ns - lastSeenNs;
             if (ns > lastSeenNs) {
@@ -43,14 +43,15 @@ final class CoverageMap {
                 lastSeenNs = ns;
             }
             if (Float.isFinite(residual)) lastResidual = .80f * lastResidual + .20f * Math.abs(residual);
-            if (passes >= REQUIRED_PASSES || ns - lastPassNs <MIN_PASS_INTERVAL_NS || travel - lastPassTravel <MIN_TRAVEL_M) return;
+            if (passes >= REQUIRED_PASSES || ns-lastPassNs<MIN_PASS_INTERVAL_NS) return;
             // новый проход требует повторного захода или заметно другого ракурса.
             float[] a = ScanMap.sub(passCamera, p), b = ScanMap.sub(camera, p);
             float la = ScanMap.norm(a), lb = ScanMap.norm(b);
             float cos = (la > .001f && lb > .001f) ? ScanMap.dot(a, b) / (la * lb): 1f;
-            boolean newAngle = cos < .945f;
-            // примерно 19 градусов: другой ракурс, а не соседний кадр.
-            if (gap <MIN_GAP_NS && !newAngle) return;
+            boolean newAngle=cos<.995f;
+            boolean moved=ScanMap.distance(camera,passCamera)>=MIN_TRAVEL_M;
+            boolean revisit=gap>=MIN_GAP_NS && travel-lastPassTravel>=MIN_TRAVEL_M;
+            if(!newAngle && !moved && !revisit) return;
             passes++;
             lastPassNs = ns;
             lastPassTravel = travel;
@@ -68,7 +69,7 @@ final class CoverageMap {
             return patches == 0 ? 0: Math.round(green * 100f / patches);
         }
         boolean enough() {
-            return patches >= 8 && green >= Math.ceil(patches * .85);
+            return patches >= 8 && green >= Math.ceil(patches * .80);
         }
     }
     private final HashMap<Long, ArrayList<Patch>> cells = new HashMap<> ();
@@ -87,17 +88,17 @@ final class CoverageMap {
         int x = cell(p[0]), y = cell(p[1]), z = cell(p[2]);
         Patch best = null, established=null;
         float bestDistance = MAX_ASSOCIATION_M * MAX_ASSOCIATION_M, establishedScore=Float.POSITIVE_INFINITY;
-        for (int dx = - 1; dx <= 1; dx++) for (int dy = - 1; dy <= 1; dy++) for (int dz = - 1; dz <= 1; dz++) {
+        for (int dx = - 2; dx <= 2; dx++) for (int dy = - 2; dy <= 2; dy++) for (int dz = - 2; dz <= 2; dz++) {
             ArrayList<Patch> list = cells.get(key(x + dx, y + dy, z + dz));
             if (list == null) continue;
             for (Patch a: list) {
-                if (ScanMap.dot(a.n, n) < .83f) continue;
+                if (ScanMap.dot(a.n, n) < .72f) continue;
                 float[] d = ScanMap.sub(p, a.p);
                 float h=ScanMap.dot(d,a.n);
                 if (Math.abs(h) > MAX_PLANE_ERROR_M) continue;
                 float len = ScanMap.dot(d, d);
                 float tangent=Math.max(0,len-h*h);
-                if(a.passes>=REQUIRED_PASSES && tangent<=.028f*.028f && Math.abs(h)<=.012f) {
+                if(a.passes>=REQUIRED_PASSES && tangent<=.040f*.040f && Math.abs(h)<=.018f) {
                     float score=tangent+4*h*h;
                     if(score<establishedScore) {established=a;establishedScore=score;}
                 }
@@ -112,14 +113,27 @@ final class CoverageMap {
     /** обновляем покрытие только для измерений, которые прошли проверку и слияние. */
     void record(float[] p, float[] n, float[] camera, long ns, float travel, float residual) {
         if (!Float.isFinite(p[0] + p[1] + p[2] + n[0] + n[1] + n[2]) || !Float.isFinite(residual) || Math.abs(residual)>MAX_PLANE_ERROR_M) return;
-        Patch patch = find(p, n);
-        if (patch == null) {
+        // Update all overlapping patches, rather than letting an already green patch starve its neighbours.
+        int x=cell(p[0]),y=cell(p[1]),z=cell(p[2]);
+        boolean matched=false;
+        for(int dx=-2;dx<=2;dx++) for(int dy=-2;dy<=2;dy++) for(int dz=-2;dz<=2;dz++) {
+            ArrayList<Patch> list=cells.get(key(x+dx,y+dy,z+dz));
+            if(list==null) continue;
+            for(Patch a:list) {
+                if(ScanMap.dot(a.n,n)<.72f) continue;
+                float[] d=ScanMap.sub(p,a.p);float h=ScanMap.dot(d,a.n);
+                if(Math.abs(h)>.018f || ScanMap.dot(d,d)-h*h>.042f*.042f) continue;
+                a.observe(camera,ns,travel,residual);matched=true;
+            }
+        }
+        if (!matched) {
+            Patch patch;
             if (size >= MAX_PATCHES) return;
             patch = new Patch(p, n, camera, ns, travel);
             cells.computeIfAbsent(key(cell(p[0]), cell(p[1]), cell(p[2])), k -> new ArrayList<> ()).add(patch);
             size++;
         }
-        else patch.observe(camera, ns, travel, residual);
+
     }
     float confidence(float[] p, float[] n) {
         Patch a = find(p, n);
@@ -127,7 +141,7 @@ final class CoverageMap {
     }
     Summary summary() {
         int green = 0;
-        for (ArrayList<Patch> list: cells.values()) for (Patch p: list) if (p.confidence() >= .95f) green++;
+        for (ArrayList<Patch> list: cells.values()) for (Patch p: list) if (p.confidence() >= .95f || confidence(p.p,p.n)>=.95f) green++;
         return new Summary(size, green);
     }
 }
