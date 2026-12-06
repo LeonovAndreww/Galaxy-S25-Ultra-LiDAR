@@ -85,27 +85,33 @@ final class CoverageMap {
     }
     private Patch find(float[] p, float[] n) {
         int x = cell(p[0]), y = cell(p[1]), z = cell(p[2]);
-        Patch best = null;
-        float bestDistance = MAX_ASSOCIATION_M * MAX_ASSOCIATION_M;
+        Patch best = null, established=null;
+        float bestDistance = MAX_ASSOCIATION_M * MAX_ASSOCIATION_M, establishedScore=Float.POSITIVE_INFINITY;
         for (int dx = - 1; dx <= 1; dx++) for (int dy = - 1; dy <= 1; dy++) for (int dz = - 1; dz <= 1; dz++) {
             ArrayList<Patch> list = cells.get(key(x + dx, y + dy, z + dz));
             if (list == null) continue;
             for (Patch a: list) {
                 if (ScanMap.dot(a.n, n) < .83f) continue;
                 float[] d = ScanMap.sub(p, a.p);
-                if (Math.abs(ScanMap.dot(d, a.n)) > MAX_PLANE_ERROR_M) continue;
+                float h=ScanMap.dot(d,a.n);
+                if (Math.abs(h) > MAX_PLANE_ERROR_M) continue;
                 float len = ScanMap.dot(d, d);
+                float tangent=Math.max(0,len-h*h);
+                if(a.passes>=REQUIRED_PASSES && tangent<=.028f*.028f && Math.abs(h)<=.012f) {
+                    float score=tangent+4*h*h;
+                    if(score<establishedScore) {established=a;establishedScore=score;}
+                }
                 if (len < bestDistance) {
                     bestDistance = len;
                     best = a;
                 }
             }
         }
-        return best;
+        return established!=null?established:best;
     }
     /** обновляем покрытие только для измерений, которые прошли проверку и слияние. */
     void record(float[] p, float[] n, float[] camera, long ns, float travel, float residual) {
-        if (!Float.isFinite(p[0] + p[1] + p[2] + n[0] + n[1] + n[2])) return;
+        if (!Float.isFinite(p[0] + p[1] + p[2] + n[0] + n[1] + n[2]) || !Float.isFinite(residual) || Math.abs(residual)>MAX_PLANE_ERROR_M) return;
         Patch patch = find(p, n);
         if (patch == null) {
             if (size >= MAX_PATCHES) return;

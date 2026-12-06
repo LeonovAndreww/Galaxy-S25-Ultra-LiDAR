@@ -137,19 +137,31 @@ final class SurfaceMesh {
         ScanMap.normalize(u);
         float[] v = ScanMap.cross(n, u);
         // уменьшаем плотность внутри участка, совпадающие измерения дают одну вершину.
-        HashMap<Long, float[]> bins = new HashMap<> ();
+        HashMap<Long, ArrayList<float[]>> bins = new HashMap<> ();
         for (int i: group) {
             float[] d = ScanMap.sub(p[i], center);
             float x = ScanMap.dot(d, u), y = ScanMap.dot(d, v), h = ScanMap.dot(d, n);
             long k = ((long) Math.floor(x / step) << 32) |((long) Math.floor(y / step) & 0xffffffffL);
-            float[] b = bins.computeIfAbsent(k, z -> new float[4]);
-            b[0] += x;
-            b[1] += y;
-            b[2] += h;
-            b[3]++;
+            bins.computeIfAbsent(k,z->new ArrayList<>()).add(new float[]{x,y,h});
         }
         ArrayList<V> vertices = new ArrayList<> ();
-        for (float[] b: bins.values()) vertices.add(new V(b[0] / b[3], b[1] / b[3], b[2] / b[3], null));
+        for(Map.Entry<Long,ArrayList<float[]>> entry:bins.entrySet()) {
+            ArrayList<float[]> bin=entry.getValue();
+            int bx=(int)(entry.getKey()>>32),by=(int)(long)entry.getKey();
+            bin.sort((a,b)->Float.compare(b[2],a[2]));
+            int first=0,bestFirst=0,bestCount=0;
+            while(first<bin.size()) {
+                int end=first+1;
+                while(end<bin.size() && bin.get(first)[2]-bin.get(end)[2]<=.010f) end++;
+                int count=end-first;
+                if(count>bestCount) {bestFirst=first;bestCount=count;}
+                if(count>=2 || supportedHeight(bins,bx,by,bin.get(first)[2])) {bestFirst=first;bestCount=count;break;}
+                first=end;
+            }
+            float x=0,y=0,h=0;
+            for(int i=bestFirst;i<bestFirst+bestCount;i++) {float[] v0=bin.get(i);x+=v0[0];y+=v0[1];h+=v0[2];}
+            vertices.add(new V(x/bestCount,y/bestCount,h/bestCount,null));
+        }
         if (vertices.size() < 6) return;
         vertices.sort(Comparator.comparingDouble((V a) -> a.x).thenComparingDouble(a -> a.y));
         // Сначала согласуем шум высоты, затем строим связную сетку без глобального сплющивания рельефа.
@@ -266,6 +278,19 @@ final class SurfaceMesh {
     private static long xyKey(int x, int y) {
         return ((long) x << 32) |(y & 0xffffffffL);
     }
+    private static boolean supportedHeight(HashMap<Long,ArrayList<float[]>> bins,int x,int y,float h) {
+        int support=0;
+        for(int dx=-2;dx<=2;dx++) for(int dy=-2;dy<=2;dy++) {
+            if(dx==0 && dy==0) continue;
+            ArrayList<float[]> near=bins.get(xyKey(x+dx,y+dy));
+            if(near==null) continue;
+            for(float[] p:near) if(Math.abs(p[2]-h)<=.010f) {
+                if(++support>=2) return true;
+                break;
+            }
+        }
+        return false;
+    }
     private static double predicted(V a, double[] f) {
         return f[0] * a.x + f[1] * a.y + f[2];
     }
@@ -307,9 +332,8 @@ final class SurfaceMesh {
                 double target = predicted(a, global);
                 double residual=target-a.h;
                 // Полируем шум плоскости, но не убираем выступы величиной с отдельный предмет.
-                if (Math.abs(residual)<=.018) a.h+=ScanMap.clamp((float)(residual*.80),-.009f,.009f);
+                if (Math.abs(residual)<=.009) a.h+=ScanMap.clamp((float)(residual*.70),-.005f,.005f);
             }
-            return;
         }
         final double radius = .060, cell = .04;
         HashMap<Long, ArrayList<V>> bins = new HashMap<> ();
@@ -321,15 +345,19 @@ final class SurfaceMesh {
             result[i] = a.h;
             if ((i & 127) == 0 && Thread.currentThread().isInterrupted()) return;
             int x = (int) Math.floor(a.x / cell), y = (int) Math.floor(a.y / cell);
-            ArrayList<V> near = new ArrayList<> ();
+            ArrayList<V> near = new ArrayList<> (), rim = new ArrayList<>();
             for (int dx = - 2; dx <= 2; dx++) for (int dy = - 2; dy <= 2; dy++) {
                 ArrayList<V> bin = bins.get(xyKey(x + dx, y + dy));
                 if (bin == null) continue;
                 for (V b: bin) {
                     double ux = b.x - a.x, uy = b.y - a.y;
-                    if (b != a && ux * ux + uy * uy <= radius * radius && Math.abs(b.h - a.h) < .023) near.add(b);
+                    if(b==a || ux*ux+uy*uy>radius*radius) continue;
+                    if(Math.abs(b.h-a.h)<.023) near.add(b);
+                    rim.add(b);
                 }
             }
+            float repaired=repairDip(a,rim);
+            if(repaired>a.h) {result[i]=repaired;continue;}
             if (near.size() < 5) continue;
             // ограничиваем число соседей в плотном облаке, выбирая ближайшие по геометрии.
             if (near.size() > 48) {
@@ -363,9 +391,47 @@ final class SurfaceMesh {
             int agree = 0;
             for (V b: near) if (Math.abs(b.h - (f[0] * (b.x - a.x) + f[1] * (b.y - a.y) + f[2])) < .009) agree++;
             if (agree < near.size() * .70) continue;
-            result[i] = a.h + ScanMap.clamp((float)(f[2] - a.h) * .75f, -.007f, .007f);
+            // Protect coherent relief: smooth height noise, not the whole object.
+            float correction=(float)(f[2]-a.h);
+            int same=0;
+            for(V b:near) if(Math.abs(b.h-a.h)<.006 && Math.hypot(b.x-a.x,b.y-a.y)<.035) same++;
+            if(Math.abs(correction)>.010f && same>=2) continue;
+            result[i]=a.h+ScanMap.clamp(correction*.70f,-.006f,.007f);
         }
         for (int i = 0; i < v.size(); i++) v.get(i).h = result[i];
+    }
+    // A real concavity has neighbouring low measurements. A single rear outlier
+    // surrounded by a locally planar rim can be lifted without flattening a protrusion.
+    private static float repairDip(V center,ArrayList<V> rim) {
+        if(rim.size()<8) return center.h;
+        float[] heights=new float[rim.size()];
+        for(int i=0;i<rim.size();i++) heights[i]=rim.get(i).h;
+        Arrays.sort(heights);
+        float median=heights[heights.length/2];
+        if(median-center.h<.012f || median-center.h>.045f) return center.h;
+        double[][] m=new double[3][4];int count=0,low=0,sectorMask=0;
+        for(V b:rim) {
+            double x=b.x-center.x,y=b.y-center.y;
+            if(Math.abs(b.h-center.h)<.008f && x*x+y*y<.035*.035) low++;
+            if(Math.abs(b.h-median)>.010f) continue;
+            double[] q={x,y,1};
+            double w=Math.exp(-(x*x+y*y)/(.045*.045));
+            for(int j=0;j<3;j++) {
+                for(int k=0;k<3;k++) m[j][k]+=w*q[j]*q[k];
+                m[j][3]+=w*q[j]*b.h;
+            }
+            if(x*x+y*y>.000025) sectorMask|=1<<(((int)Math.floor((Math.atan2(y,x)+Math.PI)*4/Math.PI))&7);
+            count++;
+        }
+        if(low>=2 || count<Math.max(8,(int)Math.ceil(rim.size()*.78)) || Integer.bitCount(sectorMask)<6) return center.h;
+        double[] fit=new double[3];
+        if(!solve(m,fit) || Math.hypot(fit[0],fit[1])>.5) return center.h;
+        int agree=0;
+        for(V b:rim) if(Math.abs(b.h-(fit[0]*(b.x-center.x)+fit[1]*(b.y-center.y)+fit[2]))<.007) agree++;
+        if(agree<rim.size()*.78) return center.h;
+        float gap=(float)(fit[2]-center.h);
+        if(gap<.012f || gap>.045f) return center.h;
+        return center.h+Math.min(.020f,gap*.75f);
     }
     private static boolean solve(double[][] m, double[] f) {
         for (int j = 0; j < 3; j++) {

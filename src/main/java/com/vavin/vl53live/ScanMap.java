@@ -16,7 +16,7 @@ final class ScanMap {
         float weight;
         int hits, last;
         final long firstNs;
-        boolean confirmed;
+        boolean confirmed, tentative;
         Point(float[] p, float[] n, int frame, long ns) {
             this.p = p.clone();
             this.n = n.clone();
@@ -43,7 +43,7 @@ final class ScanMap {
             if (last != frame) {
                 hits++;
                 last = frame;
-                if ((hits >= CONFIRM && ns - firstNs >= CONFIRM_NS) || (fastReliable && hits >= 3 && ns
+                if ((hits >= (tentative ? 5 : CONFIRM) && ns - firstNs >= CONFIRM_NS) || (!tentative && fastReliable && hits >= 3 && ns
                     - firstNs >= 125_000_000L)) confirmed = true;
             }
         }
@@ -207,6 +207,9 @@ final class ScanMap {
         return n;
     }
     private Point find(float[] p, float[] n, float tangent, float plane, boolean confirmedOnly) {
+        return find(p,n,tangent,plane,confirmedOnly,false);
+    }
+    private Point find(float[] p,float[] n,float tangent,float plane,boolean confirmedOnly,boolean pendingOnly) {
         Point best = null;
         float score = Float.MAX_VALUE;
         int x = cell(p[0]), y = cell(p[1]), z = cell(p[2]);
@@ -215,7 +218,7 @@ final class ScanMap {
             ArrayList<Point> points = grid.get(packed(x + i, y + j, z + k));
             if (points == null) continue;
             for (Point a: points) {
-                if (confirmedOnly && !a.confirmed || dot(a.n, n) < .78f) continue;
+                if ((confirmedOnly && !a.confirmed) || (pendingOnly && a.confirmed) || dot(a.n,n)<.78f) continue;
                 float[] d = sub(p, a.p);
                 float h = dot(d, a.n), l = Math.max(0, dot(d, d) - h * h);
                 if (Math.abs(h) > plane || l > tangent * tangent) continue;
@@ -227,6 +230,27 @@ final class ScanMap {
             }
         }
         return best;
+    }
+    // Classify a return behind a supported camera-facing surface.
+    // The sign matters: a closer return can be a real object on top of that surface.
+    private boolean behindCoveredSurface(float[] p,float[] n,float[] camera,float minDepth) {
+        Point front=find(p,n,.028f,.055f,true);
+        if(front==null || dot(sub(p,front.p),front.n)>=-minDepth) return false;
+        float[] view=sub(camera,front.p);
+        if(dot(view,front.n)<.40f*norm(view)) return false;
+        if(coverage.confidence(front.p,front.n)<.75f) return false;
+        int x=cell(front.p[0]),y=cell(front.p[1]),z=cell(front.p[2]),support=0;
+        for(int dx=-1;dx<=1;dx++) for(int dy=-1;dy<=1;dy++) for(int dz=-1;dz<=1;dz++) {
+            ArrayList<Point> list=grid.get(packed(x+dx,y+dy,z+dz));
+            if(list==null) continue;
+            for(Point a:list) {
+                if(!a.confirmed || dot(a.n,front.n)<.88f) continue;
+                float[] d=sub(a.p,front.p);
+                if(dot(d,d)>.030f*.030f || Math.abs(dot(d,front.n))>.008f) continue;
+                if(++support>=3) return true;
+            }
+        }
+        return false;
     }
     private boolean occupied(float[] p, float radius) {
         int x = cell(p[0]), y = cell(p[1]), z = cell(p[2]);
@@ -417,24 +441,35 @@ final class ScanMap {
         for (int i = 0; i < 64; i++) {
             if (world[i] == null) continue;
             float[] p = world[i], n = normals[i];
-            float planeTol = clamp(.010f + Math.max(0, f.mm[i] * .001f - .2f) * .04f, .010f, .030f);
-            Point old = find(p, n, tangentRadius, planeTol, false);
+            float planeTol = clamp(.012f + Math.max(0,f.mm[i]*.001f-.2f)*.025f,.012f,.026f);
+            // Merge with an established surface first. Keep the perpendicular gate tighter
+            // than the lateral sampling radius so a second depth layer is not averaged in.
+            Point old=find(p,n,tangentRadius,planeTol,true);
+            if(old==null) {
+                // Check occlusion before promoting a provisional rear layer.
+                if(behindCoveredSurface(p,n,t,planeTol)) {rejected++;continue;}
+                old=find(p,n,tangentRadius,Math.min(planeTol,.018f),false,true);
+            }
             // каждая зона tof участвует в физическом кадре только один раз;
             // расширенный поиск не должен склеивать соседние зоны в один surfel.
-            if (old != null && old.last == serial) old = null;
+            if(old!=null && old.last==serial) {
+                if(distance(p,old.p)<=.012f) {rejected++;continue;}
+                old=null;
+            }
             if (old != null) {
                 float residual = Math.abs(dot(sub(p, old.p), old.n));
                 long previousBucket = bucket(old.p);
                 float w = clamp(.3f / (f.mm[i] * .001f), .4f, 1.5f);
                 boolean alreadyConfirmed = old.confirmed;
-                old.merge(p, n, serial, f.timeNs, w, fastReliable);
+                if(!quality.tentative[i]) old.tentative=false;
+                old.merge(p,n,serial,f.timeNs,w,fastReliable && !quality.tentative[i]);
                 if (!alreadyConfirmed && old.confirmed) confirmedCount++;
                 move(old, previousBucket);
-                coverage.record(old.p, old.n, t, f.timeNs, travel, residual);
+                if(old.confirmed) coverage.record(old.p,old.n,t,f.timeNs,travel,residual);
                 merged++;
                 accepted++;
             }
-            else if (find(p, n, .015f, .055f, true) != null) {
+            else if (behindCoveredSurface(p,n,t,planeTol)) {
                 rejected++;
             }
             // повторное измерение противоречит уже подтверждённой поверхности.
@@ -442,8 +477,9 @@ final class ScanMap {
                 rejected++;
             }
             else if (total <LIMIT) {
-                insert(new Point(p, n, serial, f.timeNs));
-                coverage.record(p, n, t, f.timeNs, travel, 0);
+                Point candidate=new Point(p,n,serial,f.timeNs);
+                candidate.tentative=quality.tentative[i];
+                insert(candidate);
                 accepted++;
             }
         }
@@ -473,7 +509,12 @@ final class ScanMap {
         float[] path = new float[poses.size() * 3];
         int i = 0;
         for (ArrayList<Point> list: grid.values()) for (Point p: list) {
-            if (!provisional && !p.confirmed) continue;
+            if(!p.confirmed) {
+                if(!provisional || p.tentative || (confirmedCount>0 && p.hits<2)) continue;
+                Point stable=find(p.p,p.n,.022f,.018f,true);
+                if(stable!=null && coverage.confidence(stable.p,stable.n)>=.95f) continue;
+                if(latest!=null && behindCoveredSurface(p.p,p.n,latest.t,.012f)) continue;
+            }
             if (i >= n) break;
             System.arraycopy(p.p, 0, xyz, i * 3, 3);
             System.arraycopy(p.n, 0, normal, i * 3, 3);

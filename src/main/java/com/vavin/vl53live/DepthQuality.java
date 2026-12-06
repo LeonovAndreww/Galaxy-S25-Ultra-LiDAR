@@ -8,19 +8,47 @@ final class DepthQuality {
     static final int MIN = 200, DEFAULT_FAR = 850;
     static final class Result {
         final float[][] points, normals;
+        final boolean[] tentative;
         final int valid, center, raw;
         final float residual;
-        Result(float[][] p, float[][] n, int v, int c, int raw, float residual) {
+        Result(float[][] p, float[][] n, boolean[] tentative, int v, int c, int raw, float residual) {
             points = p;
             normals = n;
+            this.tentative=tentative;
             valid = v;
             center = c;
             this.raw = raw;
             this.residual = residual;
         }
     }
+    // Find a local normal through the central measurement, not through the dominant background.
+    private static float[] centeredNormal(float[] p,float[][] neighbours,int count,float pitch,float range) {
+        float[] best=null;
+        float bestScore=0;
+        float tolerance=ScanMap.clamp(range*.022f,.006f,.014f);
+        for(int a=0;a<count;a++) for(int b=a+1;b<count;b++) {
+            float[] u=ScanMap.sub(neighbours[a],p),v=ScanMap.sub(neighbours[b],p);
+            if(ScanMap.norm(u)>pitch*1.9f || ScanMap.norm(v)>pitch*1.9f) continue;
+            float[] n=ScanMap.cross(u,v);
+            if(ScanMap.norm(n)<pitch*pitch*.15f || !ScanMap.normalize(n)) continue;
+            if(ScanMap.dot(n,p)>0) for(int j=0;j<3;j++) n[j]=-n[j];
+            float facing=-ScanMap.dot(n,p)/range;
+            if(facing<.50f) continue;
+            int support=0;float err=0;
+            for(int j=0;j<count;j++) {
+                float[] d=ScanMap.sub(neighbours[j],p);
+                float e=Math.abs(ScanMap.dot(d,n));
+                if(ScanMap.norm(d)<=pitch*1.9f && e<=tolerance) {support++;err+=e;}
+            }
+            if(support<2) continue;
+            float score=support+.4f*facing-.3f*err/(support*tolerance);
+            if(score>bestScore) {bestScore=score;best=n;}
+        }
+        return best;
+    }
     static Result inspect(DepthFrame f, int near, int far, float fov) {
         float[][] all = new float[64][], points = new float[64][], normals = new float[64][];
+        boolean[] tentative=new boolean[64];
         int raw = 0;
         int[] central = new int[16];
         int nc = 0;
@@ -77,37 +105,46 @@ final class DepthQuality {
                     bestOrigin = neighbours[a];
                 }
             }
-            if (best == null || bestCount <Math.max(3,(n * 2 + 2) / 3)) {
-                // от тёмной поверхности иногда приходят только две рабочие соседние зоны.
-                // сохраняем реальное измерение центральной зоны только при согласованности
-                // с двумя соседними зонами. подтверждение по нескольким кадрам остаётся
-                // обязательным: нулевые значения не заменяем выдуманной геометрией.
-                if (n != 2) continue;
-                float rangeTolerance = Math.max(.012f, range * .055f);
-                if (Math.abs(ScanMap.norm(neighbours[0]) - range) > rangeTolerance || Math.abs(ScanMap.norm(neighbours[1])
-                    - range) > rangeTolerance || Math.abs(ScanMap.norm(neighbours[0])
-                    - ScanMap.norm(neighbours[1])) > rangeTolerance) continue;
-                float[] a = ScanMap.sub(neighbours[0], p), b = ScanMap.sub(neighbours[1], p);
-                float[] sparseNormal = ScanMap.cross(a, b);
-                if (ScanMap.norm(sparseNormal) < pitch * pitch * .12f || !ScanMap.normalize(sparseNormal)) continue;
-                if (ScanMap.dot(sparseNormal, p) > 0) for (int j = 0; j < 3; j++) sparseNormal[j] = - sparseNormal[j];
-                if (- ScanMap.dot(sparseNormal, p) / range < .5f) continue;
-                points[i] = p;
-                normals[i] = sparseNormal;
-                valid++;
+            boolean backgroundFit=best!=null && bestCount>=Math.max(3,(n*2+2)/3);
+            float r=backgroundFit?Math.abs(ScanMap.dot(ScanMap.sub(p,bestOrigin),best)):Float.POSITIVE_INFINITY;
+            if(backgroundFit && ScanMap.dot(best,p)>0) for(int j=0;j<3;j++) best[j]=-best[j];
+            if(!backgroundFit || r>tol || -ScanMap.dot(best,p)/range<.38f) {
+                float[][] localNeighbours=neighbours;
+                int localCount=n;
+                if(backgroundFit && r>tol) {
+                    // A normal through one foreground sample and two table samples would
+                    // describe a fictitious sloping face. Fit only same-layer neighbours.
+                    float signed=ScanMap.dot(ScanMap.sub(p,bestOrigin),best);
+                    localNeighbours=new float[n][];
+                    localCount=0;
+                    for(int j=0;j<n;j++) {
+                        float h=ScanMap.dot(ScanMap.sub(neighbours[j],bestOrigin),best);
+                        if(h*signed>0 && Math.abs(h)>=Math.max(.004f,Math.abs(signed)*.35f)
+                            && Math.abs(h-signed)<=.026f)
+                            localNeighbours[localCount++]=neighbours[j];
+                    }
+                }
+                float[] local=centeredNormal(p,localNeighbours,localCount,pitch,range);
+                if(local!=null) {
+                    points[i]=p;normals[i]=local;valid++;error+=tol*.5f;
+                    continue;
+                }
+                // A small foreground object can occupy just one ToF zone.
+                // Keep its actual range as a tentative sample, never the fitted table height.
+                // Rear outliers do not get this exception.
+                if(backgroundFit && r>tol && r<.080f
+                    && ScanMap.dot(ScanMap.sub(p,bestOrigin),best)>tol
+                    && -ScanMap.dot(best,p)/range>=.55f) {
+                    points[i]=p;normals[i]=best;tentative[i]=true;valid++;error+=tol;
+                }
                 continue;
             }
-            float r = Math.abs(ScanMap.dot(ScanMap.sub(p, bestOrigin), best));
-            if (r > tol) continue;
-            if (ScanMap.dot(best, p) > 0) for (int j = 0; j < 3; j++) best[j] = - best[j];
-            // измерения под скользящим углом слишком ненадёжны для детализации.
-            if (- ScanMap.dot(best, p) / range < .38f) continue;
             // ограничиваем поправку плоскости, чтобы не стереть реальные ступени и углы.
             float[] residuals = new float[n];
             int nr = 0;
             for (int j = 0; j < n; j++) {
                 float e = ScanMap.dot(ScanMap.sub(neighbours[j], p), best);
-                if (Math.abs(e) <= tol * 1.5f) residuals[nr++] = e;
+                if (Math.abs(e) <= tol * .75f) residuals[nr++] = e;
             }
             if (nr >= 3) {
                 Arrays.sort(residuals, 0, nr);
@@ -120,7 +157,7 @@ final class DepthQuality {
             valid++;
             error += r;
         }
-        return new Result(points, normals, valid, center, raw, valid == 0 ? 1: error / valid);
+        return new Result(points, normals, tentative, valid, center, raw, valid == 0 ? 1: error / valid);
     }
     static final class Guide {
         private static final int[] BINS = {

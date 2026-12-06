@@ -1,0 +1,10 @@
+@echo off
+setlocal
+cd /d "%~dp0.."
+set "OUT=build\surface-regression"
+if not exist "%OUT%" mkdir "%OUT%"
+set "SRC=src\main\java\com\vavin\vl53live"
+javac -encoding UTF-8 -d "%OUT%" "%SRC%\DepthFrame.java" "%SRC%\DepthQuality.java" "%SRC%\PoseGate.java" "%SRC%\ScanMap.java" "%SRC%\CoverageMap.java" "%SRC%\CoverageProjector.java" "%SRC%\SurfaceMesh.java" "%SRC%\SeamJoin.java" "%SRC%\HoleFill.java" "%SRC%\MeshPolish.java" "%SRC%\PlanarMeshRefine.java" "tests\SurfaceRegression.java"
+if errorlevel 1 exit /b 1
+java -cp "%OUT%" com.vavin.vl53live.SurfaceRegression
+exit /b %errorlevel%
