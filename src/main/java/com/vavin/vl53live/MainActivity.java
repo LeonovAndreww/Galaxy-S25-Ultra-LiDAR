@@ -372,13 +372,15 @@ public final class MainActivity extends Activity {
             return mesh;
         }
         try {
-            NeuralDepthAssist.Result result = NeuralDepthAssist.refine(getApplicationContext(), mesh, snap.xyz,
+            NeuralDepthAssist.Result result = NeuralDepthAssist.refine(getApplicationContext(), mesh, snap.xyz, snap.coverage,
                 images, (done, total) -> {
                     if (id == scanId) neuralState = "Нейросеть: " + done + "/" + total;
                 });
             if (id != scanId || Thread.currentThread().isInterrupted()) return mesh;
             neuralState = result.changed > 0 ? "Нейросеть: уточнено вершин " + result.changed
-                : "Нейросеть: поправки не подтверждены, сохранён LiDAR";
+                : result.calibrated == 0 ? "Нейросеть: нет согласованных карт глубины"
+                : result.candidates == 0 ? "Нейросеть: поверхность без существенных поправок"
+                : "Нейросеть: поправки отклонены локальной проверкой";
             return result.mesh;
         } catch (Exception | LinkageError e) {
             Log.w(TAG, "Neural assistance unavailable; retaining LiDAR mesh", e);
