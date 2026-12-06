@@ -1,172 +1,508 @@
 package com.vavin.vl53live;
+
 import java.util.*;
 import java.io.*;
+/** объединение surfel с пространственным поиском, поправкой плоскостей и проверкой повторных наблюдений. */
 
-/** Sparse surfel fusion: cross-cell association, robust plane correction, independent confirmation. */
+// склеиваем повторные измерения в одну поверхность, а не в многослойный бутерброд из столешниц.
 final class ScanMap {
-    static final float VOXEL=.005f, CELL=.025f;
-    static final int CONFIRM=4; static final long CONFIRM_NS=120_000_000L;
-    static final int LIMIT=60000;
+    static final float VOXEL = .005f, CELL = .025f;
+    static final int CONFIRM = 4;
+    static final long CONFIRM_NS = 120_000_000L;
+    static final int LIMIT = 60000;
+    // элемент поверхности хранит положение, нормаль и историю подтверждений.
     static final class Point {
-        final float[] p,n; float weight; int hits,last; final long firstNs; boolean confirmed;
-        Point(float[] p,float[] n,int frame,long ns){this.p=p.clone();this.n=n.clone();weight=1;hits=1;last=frame;firstNs=ns;}
-        void merge(float[] a,float[] b,int frame,long ns,float w,boolean fastReliable){
-            // Correct along the normal, not along the tangent: repeated passes must not drag the map.
-            if(last==frame)return; // A keyframe is one independent observation.
-            float r=dot(sub(a,p),n);w*=Math.min(1,.004f/Math.max(.0001f,Math.abs(r)));float alpha=w/(weight+w);r=clamp(r,-.006f,.006f);
-            for(int j=0;j<3;j++){p[j]+=n[j]*r*alpha;n[j]=n[j]*(1-alpha)+b[j]*alpha;}
-            normalize(n);weight=Math.min(24,weight+w);if(last!=frame){hits++;last=frame;if((hits>=CONFIRM&&ns-firstNs>=CONFIRM_NS)||
-                (fastReliable&&hits>=3&&ns-firstNs>=125_000_000L))confirmed=true;}
+        final float[] p, n;
+        float weight;
+        int hits, last;
+        final long firstNs;
+        boolean confirmed;
+        Point(float[] p, float[] n, int frame, long ns) {
+            this.p = p.clone();
+            this.n = n.clone();
+            weight = 1;
+            hits = 1;
+            last = frame;
+            firstNs = ns;
+        }
+        // поправку вносим вдоль нормали: иначе повторные проходы начнут таскать поверхность по столу.
+        void merge(float[] a, float[] b, int frame, long ns, float w, boolean fastReliable) {
+            // поправляем точку вдоль нормали: повторный проход не должен перетаскивать всю поверхность.
+            if (last == frame) return;
+            // один ключевой кадр считается одним независимым наблюдением.
+            float r = dot(sub(a, p), n);
+            w *= Math.min(1, .004f / Math.max(.0001f, Math.abs(r)));
+            float alpha = w / (weight + w);
+            r = clamp(r, - .006f, .006f);
+            for (int j = 0; j < 3; j++) {
+                p[j] += n[j] * r * alpha;
+                n[j] = n[j] * (1 - alpha) + b[j] * alpha;
+            }
+            normalize(n);
+            weight = Math.min(24, weight + w);
+            if (last != frame) {
+                hits++;
+                last = frame;
+                if ((hits >= CONFIRM && ns - firstNs >= CONFIRM_NS) || (fastReliable && hits >= 3 && ns
+                    - firstNs >= 125_000_000L)) confirmed = true;
+            }
         }
     }
-    static final class Sample {final long ns;final float[] t,q;Sample(long ns,float[] t,float[] q){this.ns=ns;this.t=t.clone();this.q=q.clone();}}
-    /** Cheap UI status: does not materialize thousands of xyz/normal/path floats. */
+    static final class Sample {
+        final long ns;
+        final float[] t, q;
+        Sample(long ns, float[] t, float[] q) {
+            this.ns = ns;
+            this.t = t.clone();
+            this.q = q.clone();
+        }
+    }
+    /** лёгкий статус без копирования тысяч точек и нормалей при каждом обновлении ui. */
     static final class Status {
-        final int confirmed,frames,pending,merged,rejected,registered;
-        final float travel,correction;
+        final int confirmed, frames, pending, merged, rejected, registered;
+        final float travel, correction;
         final Sample latest;
-        Status(int confirmed,int frames,int pending,int merged,int rejected,int registered,float travel,float correction,Sample latest){
-            this.confirmed=confirmed;this.frames=frames;this.pending=pending;this.merged=merged;
-            this.rejected=rejected;this.registered=registered;this.travel=travel;
-            this.correction=correction;this.latest=latest;
+        Status(int confirmed, int frames, int pending, int merged, int rejected, int registered, float travel, float correction,
+            Sample latest) {
+            this.confirmed = confirmed;
+            this.frames = frames;
+            this.pending = pending;
+            this.merged = merged;
+            this.rejected = rejected;
+            this.registered = registered;
+            this.travel = travel;
+            this.correction = correction;
+            this.latest = latest;
         }
     }
     static final class Snapshot {
-        final float[] xyz,normals,path,bias,coverage;final int frames,pending,merged,rejected,registered;final float travel,correction;final Sample latest;
-        Snapshot(float[] xyz,float[] normals,float[] path,float[] coverage,int frames,float travel,Sample latest,int pending,int merged,int rejected,int registered,float correction,float[] bias){this.coverage=coverage;this.bias=bias.clone();this.xyz=xyz;this.normals=normals;this.path=path;this.frames=frames;this.travel=travel;this.latest=latest;this.pending=pending;this.merged=merged;this.rejected=rejected;this.registered=registered;this.correction=correction;}
+        final float[] xyz, normals, path, bias, coverage;
+        final int frames, pending, merged, rejected, registered;
+        final float travel, correction;
+        final Sample latest;
+        Snapshot(float[] xyz, float[] normals, float[] path, float[] coverage, int frames, float travel, Sample latest,
+            int pending, int merged, int rejected, int registered, float correction, float[] bias) {
+            this.coverage = coverage;
+            this.bias = bias.clone();
+            this.xyz = xyz;
+            this.normals = normals;
+            this.path = path;
+            this.frames = frames;
+            this.travel = travel;
+            this.latest = latest;
+            this.pending = pending;
+            this.merged = merged;
+            this.rejected = rejected;
+            this.registered = registered;
+            this.correction = correction;
+        }
     }
-    private final HashMap<Long,ArrayList<Point>> grid=new HashMap<>();
-    private final CoverageMap coverage=new CoverageMap();
-    private final ArrayList<Sample> poses=new ArrayList<>();
-    private Sample latest,lastPath,lastKey;private DepthFrame lastDepth;private int frames,serial,total,confirmedCount,merged,rejected,registered;private float travel,correction;
-    private float[] bias=new float[3];
-    synchronized void clear(){grid.clear();coverage.clear();poses.clear();latest=lastPath=lastKey=null;lastDepth=null;frames=serial=total=confirmedCount=merged=rejected=registered=0;travel=correction=0;conflicts=0;lastAlignment=0;lastConflictNs=0;overlap=0;overlapBad=0;bias=new float[3];}
-    static long key(float x,float y,float z){return packed((int)Math.floor(x/VOXEL),(int)Math.floor(y/VOXEL),(int)Math.floor(z/VOXEL));}
-    private static long packed(int a,int b,int c){return ((a&0x1fffffL)<<42)|((b&0x1fffffL)<<21)|(c&0x1fffffL);}
-    private static int cell(float x){return (int)Math.floor(x/CELL);}
-    private static long bucket(float[] p){return packed(cell(p[0]),cell(p[1]),cell(p[2]));}
-    static float[] ray(int x,int y,int mm,float fov){float t=(float)Math.tan(Math.toRadians(fov*.5));float u=((x+.5f)/4f-1)*t,v=((y+.5f)/4f-1)*t;float s=mm*.001f/(float)Math.sqrt(1+u*u+v*v);return new float[]{u*s,-v*s,-s};}
-    static float[] transform(float[] p,float[] t,float[] q){float x=q[0],y=q[1],z=q[2],w=q[3];float a=2*(y*p[2]-z*p[1]),b=2*(z*p[0]-x*p[2]),c=2*(x*p[1]-y*p[0]);return new float[]{p[0]+w*a+y*c-z*b+t[0],p[1]+w*b+z*a-x*c+t[1],p[2]+w*c+x*b-y*a+t[2]};}
-    static float distance(float[] a,float[] b){return norm(sub(a,b));}
-    static float[] sub(float[] a,float[] b){return new float[]{a[0]-b[0],a[1]-b[1],a[2]-b[2]};}
-    static float[] sum(float[] a,float[] b){return new float[]{a[0]+b[0],a[1]+b[1],a[2]+b[2]};}
-    static float dot(float[] a,float[] b){return a[0]*b[0]+a[1]*b[1]+a[2]*b[2];}
-    static float norm(float[] a){return (float)Math.sqrt(dot(a,a));}
-    static float[] cross(float[] a,float[] b){return new float[]{a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]};}
-    static boolean normalize(float[] a){float d=norm(a);if(d<1e-7||!Float.isFinite(d))return false;for(int j=0;j<3;j++)a[j]/=d;return true;}
-    static float clamp(float x,float a,float b){return Math.max(a,Math.min(b,x));}
-    synchronized void pose(long ns,float[] t,float[] q){float[] corrected=sum(t,bias);latest=new Sample(ns,corrected,q);if(lastPath==null||distance(lastPath.t,corrected)>=.02f){if(lastPath!=null)travel+=distance(lastPath.t,corrected);lastPath=latest;if(poses.size()<30000)poses.add(latest);}}
-    private static float[] normal(float[][] local,int x,int y){
-        float[] p=local[y*8+x],nx=null,ny=null;float threshold=Math.max(.035f,norm(p)*.18f);
-        if(x<7&&local[y*8+x+1]!=null&&distance(local[y*8+x+1],p)<threshold)nx=sub(local[y*8+x+1],p);
-        else if(x>0&&local[y*8+x-1]!=null&&distance(local[y*8+x-1],p)<threshold)nx=sub(p,local[y*8+x-1]);
-        if(y<7&&local[(y+1)*8+x]!=null&&distance(local[(y+1)*8+x],p)<threshold)ny=sub(local[(y+1)*8+x],p);
-        else if(y>0&&local[(y-1)*8+x]!=null&&distance(local[(y-1)*8+x],p)<threshold)ny=sub(p,local[(y-1)*8+x]);
-        if(nx==null||ny==null)return null;float[] n=cross(nx,ny);if(!normalize(n))return null;if(dot(n,p)>0)for(int j=0;j<3;j++)n[j]=-n[j];return n;
+    private final HashMap<Long, ArrayList<Point>> grid = new HashMap<> ();
+    private final CoverageMap coverage = new CoverageMap();
+    private final ArrayList<Sample> poses = new ArrayList<> ();
+    private Sample latest, lastPath, lastKey;
+    private DepthFrame lastDepth;
+    private int frames, serial, total, confirmedCount, merged, rejected, registered;
+    private float travel, correction;
+    private float[] bias = new float[3];
+    synchronized void clear() {
+        grid.clear();
+        coverage.clear();
+        poses.clear();
+        latest = lastPath = lastKey = null;
+        lastDepth = null;
+        frames = serial = total = confirmedCount = merged = rejected = registered = 0;
+        travel = correction = 0;
+        conflicts = 0;
+        lastAlignment = 0;
+        lastConflictNs = 0;
+        overlap = 0;
+        overlapBad = 0;
+        bias = new float[3];
     }
-    private Point find(float[] p,float[] n,float tangent,float plane,boolean confirmedOnly){
-        Point best=null;float score=Float.MAX_VALUE;int x=cell(p[0]),y=cell(p[1]),z=cell(p[2]);int reach=(int)Math.ceil(Math.hypot(tangent,plane)/CELL);
-        for(int i=-reach;i<=reach;i++)for(int j=-reach;j<=reach;j++)for(int k=-reach;k<=reach;k++){
-            ArrayList<Point> points=grid.get(packed(x+i,y+j,z+k));if(points==null)continue;for(Point a:points){if(confirmedOnly&&!a.confirmed||dot(a.n,n)<.78f)continue;float[] d=sub(p,a.p);float h=dot(d,a.n),l=Math.max(0,dot(d,d)-h*h);if(Math.abs(h)>plane||l>tangent*tangent)continue;float s=l+h*h*.7f;if(s<score){score=s;best=a;}}}
-        return best;
+    static long key(float x, float y, float z) {
+        return packed((int) Math.floor(x / VOXEL),(int) Math.floor(y / VOXEL),(int) Math.floor(z / VOXEL));
     }
-    private boolean occupied(float[] p,float radius){int x=cell(p[0]),y=cell(p[1]),z=cell(p[2]);float r2=radius*radius;for(int i=-1;i<=1;i++)for(int j=-1;j<=1;j++)for(int k=-1;k<=1;k++){ArrayList<Point> list=grid.get(packed(x+i,y+j,z+k));if(list==null)continue;for(Point a:list){float dx=p[0]-a.p[0],dy=p[1]-a.p[1],dz=p[2]-a.p[2];if(dx*dx+dy*dy+dz*dz<r2)return true;}}return false;}
-    private void insert(Point a){grid.computeIfAbsent(bucket(a.p),k->new ArrayList<>()).add(a);total++;}
-    private void move(Point a,long old){long k=bucket(a.p);if(k==old)return;ArrayList<Point> list=grid.get(old);list.remove(a);if(list.isEmpty())grid.remove(old);grid.computeIfAbsent(k,v->new ArrayList<>()).add(a);}
-    private void expire(){Iterator<ArrayList<Point>> it=grid.values().iterator();while(it.hasNext()){ArrayList<Point> list=it.next();int n=list.size();list.removeIf(p->!p.confirmed&&serial-p.last>60);total-=n-list.size();if(list.isEmpty())it.remove();}}
-    /** Reject a frame only on strong overlapping evidence. No overlap is not a mismatch. */
-    private boolean consistent(float[][] world,float[][] normals,int valid,int centerMm){
-        overlap=overlapBad=0;
-        if(total<12)return true;float threshold=clamp(centerMm*.00005f+.008f,.022f,.040f);float[] residuals=new float[64];int count=0,bad=0;
-        for(int i=0;i<64;i++){if(world[i]==null||normals[i]==null)continue;Point p=find(world[i],normals[i],.025f,.060f,true);if(p==null)continue;float r=Math.abs(dot(sub(world[i],p.p),p.n));residuals[count++]=r;if(r>threshold)bad++;}
-        overlap=count;overlapBad=bad;
-        if(count>0){Arrays.sort(residuals,0,count);correction=residuals[count/2];}
-        // A small common region, object edge or new surface must not veto an entire frame.
-        if(count<Math.max(16,(valid+1)/2))return true;
-        registered++;
-        return !(correction>threshold && bad>=Math.ceil(count*.75));
+    private static long packed(int a, int b, int c) {
+        return ((a & 0x1fffffL) << 42) |((b & 0x1fffffL) << 21) |(c & 0x1fffffL);
     }
-    /** Bounded point-to-plane alignment for THIS observation only. The anchor, map and VIO are never translated.
-     * Damping leaves unconstrained tangential directions unchanged on a flat surface. */
-    private float[] alignObservation(float[][] world,float[][] normals,int valid){
-        double[][] a=new double[3][4];float[] residual=new float[64];float[][] ns=new float[64][];int count=0;
-        for(int i=0;i<64;i++){if(world[i]==null||normals[i]==null)continue;Point old=find(world[i],normals[i],.018f,.025f,true);if(old==null)continue;float r=dot(sub(world[i],old.p),old.n);if(Math.abs(r)>.018f)continue;float w=Math.min(1,.007f/Math.max(.0001f,Math.abs(r)));residual[count]=r;ns[count++]=old.n;
-            for(int j=0;j<3;j++){for(int k=0;k<3;k++)a[j][k]+=w*old.n[j]*old.n[k];a[j][3]-=w*old.n[j]*r;}}
-        if(count<Math.max(18,(int)Math.ceil(valid*.60)))return new float[3];
-        for(int j=0;j<3;j++)a[j][j]+=count*.08; // strong prior on the VIO position
-        for(int j=0;j<3;j++){int k=j;for(int z=j+1;z<3;z++)if(Math.abs(a[z][j])>Math.abs(a[k][j]))k=z;double[] row=a[j];a[j]=a[k];a[k]=row;if(Math.abs(a[j][j])<1e-10)return new float[3];double d=a[j][j];for(k=j;k<4;k++)a[j][k]/=d;for(k=0;k<3;k++)if(k!=j){d=a[k][j];for(int z=j;z<4;z++)a[k][z]-=d*a[j][z];}}
-        float[] delta={(float)a[0][3],(float)a[1][3],(float)a[2][3]};float len=norm(delta);if(!Float.isFinite(len)||len<.001f||len>.012f)return new float[3];if(len>.006f)for(int j=0;j<3;j++)delta[j]*=.006f/len;
-        float before=0,after=0;for(int i=0;i<count;i++){before+=Math.abs(residual[i]);after+=Math.abs(residual[i]+dot(delta,ns[i]));}if(after>before*.75f)return new float[3];return delta;
+    private static int cell(float x) {
+        return (int) Math.floor(x / CELL);
     }
-    private volatile int conflicts,overlap,overlapBad;private volatile float lastAlignment;float alignmentMm(){return lastAlignment*1000;}
-    private long lastConflictNs;
-    boolean trackingConflict(){return conflicts>=4;}
-    int conflictCount(){return conflicts;}
-    int overlapCount(){return overlap;}
-    int overlapBadCount(){return overlapBad;}
-    synchronized int add(DepthFrame f,float[] t,float[] q,int near,int far,float fov,boolean filterFlags){
-        return add(f,t,q,near,far,fov,filterFlags,true);
+    private static long bucket(float[] p) {
+        return packed(cell(p[0]), cell(p[1]), cell(p[2]));
     }
-    synchronized int add(DepthFrame f,float[] t,float[] q,int near,int far,float fov,boolean filterFlags,boolean fastScan){
-        if(lastKey!=null){long dt=f.timeNs-lastKey.ns;if(dt<15_000_000L||f.sameValues(lastDepth))return 0;}
-        DepthQuality.Result quality=DepthQuality.inspect(f,near,far,fov);
-        float[][] world=new float[64][],normals=new float[64][];int valid=quality.valid;float[] camera=t;
-        rejected+=quality.raw-valid;
-        for(int i=0;i<64;i++){if(quality.points[i]==null)continue;world[i]=transform(quality.points[i],camera,q);normals[i]=transform(quality.normals[i],new float[3],q);normalize(normals[i]);}
-        if(valid<6)return 0;
-        // A moving 8x8 field gives fewer repetitions at any single physical spot.
-        // Track the sweep along the surface so we can associate 3 distinct reliable
-        // observations without demanding that the phone dwell at exactly one XY point.
-        float motionSpeed=0;
-        if(fastScan&&lastKey!=null){
-            float dt=(f.timeNs-lastKey.ns)*1e-9f;
-            if(dt>.001f&&dt<.5f){
-                float linear=distance(t,lastKey.t)/dt;
-                float angular=(float)Math.toRadians(PoseGate.angle(q,lastKey.q))/dt;
-                motionSpeed=Math.min(.18f,linear+angular*Math.max(.2f,quality.center*.001f));
+    static float[] ray(int x, int y, int mm, float fov) {
+        float t = (float) Math.tan(Math.toRadians(fov * .5));
+        float u = ((x + .5f) / 4f - 1) * t, v = ((y + .5f) / 4f - 1) * t;
+        float s = mm * .001f / (float) Math.sqrt(1 + u * u + v * v);
+        return new float[] {
+            u * s, - v * s, - s
+        };
+    }
+    static float[] transform(float[] p, float[] t, float[] q) {
+        float x = q[0], y = q[1], z = q[2], w = q[3];
+        float a = 2 * (y * p[2] - z * p[1]), b = 2 * (z * p[0] - x * p[2]), c = 2 * (x * p[1] - y * p[0]);
+        return new float[] {
+            p[0] + w * a + y * c - z * b + t[0], p[1] + w * b + z * a - x * c + t[1], p[2] + w * c + x * b - y * a + t[2]
+        };
+    }
+    static float distance(float[] a, float[] b) {
+        return norm(sub(a, b));
+    }
+    static float[] sub(float[] a, float[] b) {
+        return new float[] {
+            a[0] - b[0], a[1] - b[1], a[2] - b[2]
+        };
+    }
+    static float[] sum(float[] a, float[] b) {
+        return new float[] {
+            a[0] + b[0], a[1] + b[1], a[2] + b[2]
+        };
+    }
+    static float dot(float[] a, float[] b) {
+        return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    }
+    static float norm(float[] a) {
+        return (float) Math.sqrt(dot(a, a));
+    }
+    static float[] cross(float[] a, float[] b) {
+        return new float[] {
+            a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]
+        };
+    }
+    static boolean normalize(float[] a) {
+        float d = norm(a);
+        if (d < 1e-7 || !Float.isFinite(d)) return false;
+        for (int j = 0; j < 3; j++) a[j] /= d;
+        return true;
+    }
+    static float clamp(float x, float a, float b) {
+        return Math.max(a, Math.min(b, x));
+    }
+    synchronized void pose(long ns, float[] t, float[] q) {
+        float[] corrected = sum(t, bias);
+        latest = new Sample(ns, corrected, q);
+        if (lastPath == null || distance(lastPath.t, corrected) >= .02f) {
+            if (lastPath != null) travel += distance(lastPath.t, corrected);
+            lastPath = latest;
+            if (poses.size() < 30000) poses.add(latest);
+        }
+    }
+    private static float[] normal(float[][] local, int x, int y) {
+        float[] p = local[y * 8 + x], nx = null, ny = null;
+        float threshold = Math.max(.035f, norm(p) * .18f);
+        if (x < 7 && local[y * 8 + x + 1] != null && distance(local[y * 8 + x + 1], p) < threshold) nx = sub(local[y * 8
+            + x + 1], p);
+        else if (x > 0 && local[y * 8 + x - 1] != null && distance(local[y * 8 + x - 1], p) < threshold) nx = sub(p,
+            local[y * 8 + x - 1]);
+        if (y < 7 && local[(y + 1) * 8 + x] != null && distance(local[(y + 1) * 8 + x], p) < threshold) ny = sub(local[(y + 1)
+            * 8 + x], p);
+        else if (y > 0 && local[(y - 1) * 8 + x] != null && distance(local[(y - 1) * 8 + x], p) < threshold) ny = sub(p,
+            local[(y - 1) * 8 + x]);
+        if (nx == null || ny == null) return null;
+        float[] n = cross(nx, ny);
+        if (!normalize(n)) return null;
+        if (dot(n, p) > 0) for (int j = 0; j < 3; j++) n[j] = - n[j];
+        return n;
+    }
+    private Point find(float[] p, float[] n, float tangent, float plane, boolean confirmedOnly) {
+        Point best = null;
+        float score = Float.MAX_VALUE;
+        int x = cell(p[0]), y = cell(p[1]), z = cell(p[2]);
+        int reach = (int) Math.ceil(Math.hypot(tangent, plane) / CELL);
+        for (int i = - reach; i <= reach; i++) for (int j = - reach; j <= reach; j++) for (int k = - reach; k <= reach; k++) {
+            ArrayList<Point> points = grid.get(packed(x + i, y + j, z + k));
+            if (points == null) continue;
+            for (Point a: points) {
+                if (confirmedOnly && !a.confirmed || dot(a.n, n) < .78f) continue;
+                float[] d = sub(p, a.p);
+                float h = dot(d, a.n), l = Math.max(0, dot(d, d) - h * h);
+                if (Math.abs(h) > plane || l > tangent * tangent) continue;
+                float s = l + h * h * .7f;
+                if (s < score) {
+                    score = s;
+                    best = a;
+                }
             }
         }
-        // Static maps keep the exact 8 mm association radius of v0.11.
-        float tangentRadius=clamp(.008f+motionSpeed*.18f,.008f,.025f);
-        boolean fastReliable=fastScan&&motionSpeed>=.070f&&valid>=24;
-        serial++;lastKey=new Sample(f.timeNs,t,q);lastDepth=f;correction=0;lastAlignment=0;if(!consistent(world,normals,valid,quality.center)){rejected+=valid;conflicts=(lastConflictNs>0&&f.timeNs-lastConflictNs<=350_000_000L)?conflicts+1:1;lastConflictNs=f.timeNs;return 0;}conflicts=0;lastConflictNs=0;
-        float[] localAlignment=alignObservation(world,normals,valid);float alignmentLength=norm(localAlignment);if(alignmentLength>0){for(int i=0;i<64;i++)if(world[i]!=null)world[i]=sum(world[i],localAlignment);}
-        lastAlignment=alignmentLength;
-        int accepted=0;
-        for(int i=0;i<64;i++){if(world[i]==null)continue;float[] p=world[i],n=normals[i];float planeTol=clamp(.010f+Math.max(0,f.mm[i]*.001f-.2f)*.04f,.010f,.030f);Point old=find(p,n,tangentRadius,planeTol,false);
-            // Every ToF zone may contribute once per physical frame. The wider moving
-            // association must not collapse neighbouring zones into a single surfel.
-            if(old!=null&&old.last==serial)old=null;
-            if(old!=null){float residual=Math.abs(dot(sub(p,old.p),old.n));long previousBucket=bucket(old.p);float w=clamp(.3f/(f.mm[i]*.001f),.4f,1.5f);boolean alreadyConfirmed=old.confirmed;old.merge(p,n,serial,f.timeNs,w,fastReliable);if(!alreadyConfirmed&&old.confirmed)confirmedCount++;move(old,previousBucket);coverage.record(p,n,t,f.timeNs,travel,residual);merged++;accepted++;}
-            else if(find(p,n,.015f,.055f,true)!=null){rejected++;} // inconsistent repeat near an existing surface
-            else if(occupied(p,.006f)){rejected++;}
-            else if(total<LIMIT){insert(new Point(p,n,serial,f.timeNs));coverage.record(p,n,t,f.timeNs,travel,0);accepted++;}
-        }
-        if(serial%4==0)expire();if(accepted>0)frames++;return accepted;
+        return best;
     }
-    synchronized float[] correctionVector(){return bias.clone();}
-    synchronized int size(){return confirmedCount;}
-    synchronized Status status(){return new Status(confirmedCount,frames,total-confirmedCount,merged,rejected,registered,travel,correction,latest);}
-    synchronized CoverageMap.Summary coverageSummary(){return coverage.summary();}
-    synchronized Snapshot snapshot(){return snapshot(false);}
-    /** Live preview includes provisional red surfaces; final model and exports remain confirmed-only. */
-    synchronized Snapshot snapshot(boolean provisional){
-        int n=provisional?total:confirmedCount;
-        float[] xyz=new float[n*3],normal=new float[n*3],grade=new float[n];
-        float[] path=new float[poses.size()*3];int i=0;
-        for(ArrayList<Point> list:grid.values())for(Point p:list){
-            if(!provisional&&!p.confirmed)continue;
-            if(i>=n)break;
-            System.arraycopy(p.p,0,xyz,i*3,3);
-            System.arraycopy(p.n,0,normal,i*3,3);
-            grade[i]=coverage.confidence(p.p,p.n);
+    private boolean occupied(float[] p, float radius) {
+        int x = cell(p[0]), y = cell(p[1]), z = cell(p[2]);
+        float r2 = radius * radius;
+        for (int i = - 1; i <= 1; i++) for (int j = - 1; j <= 1; j++) for (int k = - 1; k <= 1; k++) {
+            ArrayList<Point> list = grid.get(packed(x + i, y + j, z + k));
+            if (list == null) continue;
+            for (Point a: list) {
+                float dx = p[0] - a.p[0], dy = p[1] - a.p[1], dz = p[2] - a.p[2];
+                if (dx * dx + dy * dy + dz * dz < r2) return true;
+            }
+        }
+        return false;
+    }
+    private void insert(Point a) {
+        grid.computeIfAbsent(bucket(a.p), k -> new ArrayList<> ()).add(a);
+        total++;
+    }
+    private void move(Point a, long old) {
+        long k = bucket(a.p);
+        if (k == old) return;
+        ArrayList<Point> list = grid.get(old);
+        list.remove(a);
+        if (list.isEmpty()) grid.remove(old);
+        grid.computeIfAbsent(k, v -> new ArrayList<> ()).add(a);
+    }
+    private void expire() {
+        Iterator<ArrayList<Point>> it = grid.values().iterator();
+        while (it.hasNext()) {
+            ArrayList<Point> list = it.next();
+            int n = list.size();
+            list.removeIf(p -> !p.confirmed && serial - p.last > 60);
+            total -= n - list.size();
+            if (list.isEmpty()) it.remove();
+        }
+    }
+    /** отклоняем кадр при явном конфликте перекрывающихся измерений; отсутствие перекрытия не ошибка. */
+    private boolean consistent(float[][] world, float[][] normals, int valid, int centerMm) {
+        overlap = overlapBad = 0;
+        if (total < 12) return true;
+        float threshold = clamp(centerMm * .00005f + .008f, .022f, .040f);
+        float[] residuals = new float[64];
+        int count = 0, bad = 0;
+        for (int i = 0; i < 64; i++) {
+            if (world[i] == null || normals[i] == null) continue;
+            Point p = find(world[i], normals[i], .025f, .060f, true);
+            if (p == null) continue;
+            float r = Math.abs(dot(sub(world[i], p.p), p.n));
+            residuals[count++] = r;
+            if (r > threshold) bad++;
+        }
+        overlap = count;
+        overlapBad = bad;
+        if (count > 0) {
+            Arrays.sort(residuals, 0, count);
+            correction = residuals[count / 2];
+        }
+        // небольшое пересечение или край предмета не должны браковать целый кадр.
+        if (count <Math.max(16,(valid + 1) / 2)) return true;
+        registered++;
+        return !(correction > threshold && bad >= Math.ceil(count * .75));
+    }
+    /** локальное согласование point-to-plane только для нового наблюдения.
+         * якорь и карту не перемещаем, неопределённые касательные направления не трогаем. */
+    private float[] alignObservation(float[][] world, float[][] normals, int valid) {
+        double[][] a = new double[3][4];
+        float[] residual = new float[64];
+        float[][] ns = new float[64][];
+        int count = 0;
+        for (int i = 0; i < 64; i++) {
+            if (world[i] == null || normals[i] == null) continue;
+            Point old = find(world[i], normals[i], .018f, .025f, true);
+            if (old == null) continue;
+            float r = dot(sub(world[i], old.p), old.n);
+            if (Math.abs(r) > .018f) continue;
+            float w = Math.min(1, .007f / Math.max(.0001f, Math.abs(r)));
+            residual[count] = r;
+            ns[count++] = old.n;
+            for (int j = 0; j < 3; j++) {
+                for (int k = 0; k < 3; k++) a[j][k] += w * old.n[j] * old.n[k];
+                a[j][3] -= w * old.n[j] * r;
+            }
+        }
+        if (count <Math.max(18,(int) Math.ceil(valid * .60))) return new float[3];
+        for (int j = 0; j < 3; j++) a[j][j] += count * .08;
+        // небольшая поправка относительно позы vio, а не попытка переписать траекторию.
+        for (int j = 0; j < 3; j++) {
+            int k = j;
+            for (int z = j + 1; z < 3; z++) if (Math.abs(a[z][j]) > Math.abs(a[k][j])) k = z;
+            double[] row = a[j];
+            a[j] = a[k];
+            a[k] = row;
+            if (Math.abs(a[j][j]) < 1e-10) return new float[3];
+            double d = a[j][j];
+            for (k = j; k < 4; k++) a[j][k] /= d;
+            for (k = 0; k < 3; k++) if (k != j) {
+                d = a[k][j];
+                for (int z = j; z < 4; z++) a[k][z] -= d * a[j][z];
+            }
+        }
+        float[] delta = {
+            (float) a[0][3],(float) a[1][3],(float) a[2][3]
+        };
+        float len = norm(delta);
+        if (!Float.isFinite(len) || len < .001f || len > .012f) return new float[3];
+        if (len > .006f) for (int j = 0; j < 3; j++) delta[j] *= .006f / len;
+        float before = 0, after = 0;
+        for (int i = 0; i < count; i++) {
+            before += Math.abs(residual[i]);
+            after += Math.abs(residual[i] + dot(delta, ns[i]));
+        }
+        if (after > before * .75f) return new float[3];
+        return delta;
+    }
+    private volatile int conflicts, overlap, overlapBad;
+    private volatile float lastAlignment;
+    float alignmentMm() {
+        return lastAlignment * 1000;
+    }
+    private long lastConflictNs;
+    boolean trackingConflict() {
+        return conflicts >= 4;
+    }
+    int conflictCount() {
+        return conflicts;
+    }
+    int overlapCount() {
+        return overlap;
+    }
+    int overlapBadCount() {
+        return overlapBad;
+    }
+    synchronized int add(DepthFrame f, float[] t, float[] q, int near, int far, float fov, boolean filterFlags) {
+        return add(f, t, q, near, far, fov, filterFlags, true);
+    }
+    synchronized int add(DepthFrame f, float[] t, float[] q, int near, int far, float fov, boolean filterFlags, boolean fastScan) {
+        if (lastKey != null) {
+            long dt = f.timeNs - lastKey.ns;
+            if (dt < 15_000_000L || f.sameValues(lastDepth)) return 0;
+        }
+        DepthQuality.Result quality = DepthQuality.inspect(f, near, far, fov);
+        float[][] world = new float[64][], normals = new float[64][];
+        int valid = quality.valid;
+        float[] camera = t;
+        rejected += quality.raw - valid;
+        for (int i = 0; i < 64; i++) {
+            if (quality.points[i] == null) continue;
+            world[i] = transform(quality.points[i], camera, q);
+            normals[i] = transform(quality.normals[i], new float[3], q);
+            normalize(normals[i]);
+        }
+        if (valid < 6) return 0;
+        // при движении матрицы 8x8 повторов в одной физической точке меньше.
+        // учитываем движение вдоль поверхности, чтобы связать три независимых
+        // наблюдения без необходимости держать телефон над одной точкой.
+        float motionSpeed = 0;
+        if (fastScan && lastKey != null) {
+            float dt = (f.timeNs - lastKey.ns) * 1e-9f;
+            if (dt > .001f && dt < .5f) {
+                float linear = distance(t, lastKey.t) / dt;
+                float angular = (float) Math.toRadians(PoseGate.angle(q, lastKey.q)) / dt;
+                motionSpeed = Math.min(.18f, linear + angular * Math.max(.2f, quality.center * .001f));
+            }
+        }
+        // на неподвижной сцене сохраняем радиус объединения 8 мм.
+        float tangentRadius = clamp(.008f + motionSpeed * .18f, .008f, .025f);
+        boolean fastReliable = fastScan && motionSpeed >= .070f && valid >= 24;
+        serial++;
+        lastKey = new Sample(f.timeNs, t, q);
+        lastDepth = f;
+        correction = 0;
+        lastAlignment = 0;
+        if (!consistent(world, normals, valid, quality.center)) {
+            rejected += valid;
+            conflicts = (lastConflictNs > 0 && f.timeNs - lastConflictNs <= 350_000_000L) ? conflicts + 1: 1;
+            lastConflictNs = f.timeNs;
+            return 0;
+        }
+        conflicts = 0;
+        lastConflictNs = 0;
+        float[] localAlignment = alignObservation(world, normals, valid);
+        float alignmentLength = norm(localAlignment);
+        if (alignmentLength > 0) {
+            for (int i = 0; i < 64; i++) if (world[i] != null) world[i] = sum(world[i], localAlignment);
+        }
+        lastAlignment = alignmentLength;
+        int accepted = 0;
+        for (int i = 0; i < 64; i++) {
+            if (world[i] == null) continue;
+            float[] p = world[i], n = normals[i];
+            float planeTol = clamp(.010f + Math.max(0, f.mm[i] * .001f - .2f) * .04f, .010f, .030f);
+            Point old = find(p, n, tangentRadius, planeTol, false);
+            // каждая зона tof участвует в физическом кадре только один раз;
+            // расширенный поиск не должен склеивать соседние зоны в один surfel.
+            if (old != null && old.last == serial) old = null;
+            if (old != null) {
+                float residual = Math.abs(dot(sub(p, old.p), old.n));
+                long previousBucket = bucket(old.p);
+                float w = clamp(.3f / (f.mm[i] * .001f), .4f, 1.5f);
+                boolean alreadyConfirmed = old.confirmed;
+                old.merge(p, n, serial, f.timeNs, w, fastReliable);
+                if (!alreadyConfirmed && old.confirmed) confirmedCount++;
+                move(old, previousBucket);
+                coverage.record(p, n, t, f.timeNs, travel, residual);
+                merged++;
+                accepted++;
+            }
+            else if (find(p, n, .015f, .055f, true) != null) {
+                rejected++;
+            }
+            // повторное измерение противоречит уже подтверждённой поверхности.
+            else if (occupied(p, .006f)) {
+                rejected++;
+            }
+            else if (total <LIMIT) {
+                insert(new Point(p, n, serial, f.timeNs));
+                coverage.record(p, n, t, f.timeNs, travel, 0);
+                accepted++;
+            }
+        }
+        if (serial % 4 == 0) expire();
+        if (accepted > 0) frames++;
+        return accepted;
+    }
+    synchronized float[] correctionVector() {
+        return bias.clone();
+    }
+    synchronized int size() {
+        return confirmedCount;
+    }
+    synchronized Status status() {
+        return new Status(confirmedCount, frames, total - confirmedCount, merged, rejected, registered, travel, correction, latest);
+    }
+    synchronized CoverageMap.Summary coverageSummary() {
+        return coverage.summary();
+    }
+    synchronized Snapshot snapshot() {
+        return snapshot(false);
+    }
+    /** в предпросмотре есть черновые красные участки, в экспорте только подтверждённая геометрия. */
+    synchronized Snapshot snapshot(boolean provisional) {
+        int n = provisional ? total: confirmedCount;
+        float[] xyz = new float[n * 3], normal = new float[n * 3], grade = new float[n];
+        float[] path = new float[poses.size() * 3];
+        int i = 0;
+        for (ArrayList<Point> list: grid.values()) for (Point p: list) {
+            if (!provisional && !p.confirmed) continue;
+            if (i >= n) break;
+            System.arraycopy(p.p, 0, xyz, i * 3, 3);
+            System.arraycopy(p.n, 0, normal, i * 3, 3);
+            grade[i] = coverage.confidence(p.p, p.n);
             i++;
         }
-        if(i!=n){xyz=Arrays.copyOf(xyz,i*3);normal=Arrays.copyOf(normal,i*3);grade=Arrays.copyOf(grade,i);}
-        int j=0;for(Sample p:poses)for(float v:p.t)path[j++]=v;
-        return new Snapshot(xyz,normal,path,grade,frames,travel,latest,total-confirmedCount,merged,rejected,registered,correction,bias);
+        if (i != n) {
+            xyz = Arrays.copyOf(xyz, i * 3);
+            normal = Arrays.copyOf(normal, i * 3);
+            grade = Arrays.copyOf(grade, i);
+        }
+        int j = 0;
+        for (Sample p: poses) for (float v: p.t) path[j++] = v;
+        return new Snapshot(xyz, normal, path, grade, frames, travel, latest, total - confirmedCount, merged, rejected, registered,
+            correction, bias);
     }
-    synchronized ArrayList<Sample> samples(){return new ArrayList<>(poses);}
-    static void ply(Writer out,Snapshot s)throws IOException{out.write("ply\nformat ascii 1.0\ncomment confirmed surfels in meters\nelement vertex "+s.xyz.length/3+"\nproperty float x\nproperty float y\nproperty float z\nproperty float nx\nproperty float ny\nproperty float nz\nend_header\n");for(int i=0;i<s.xyz.length;i+=3)out.write(s.xyz[i]+" "+s.xyz[i+1]+" "+s.xyz[i+2]+" "+s.normals[i]+" "+s.normals[i+1]+" "+s.normals[i+2]+"\n");}
-    static void csv(Writer out,List<Sample> samples)throws IOException{out.write("timestamp_ns,x_m,y_m,z_m,qx,qy,qz,qw\n");for(Sample s:samples)out.write(s.ns+","+s.t[0]+","+s.t[1]+","+s.t[2]+","+s.q[0]+","+s.q[1]+","+s.q[2]+","+s.q[3]+"\n");}
+    synchronized ArrayList<Sample> samples() {
+        return new ArrayList<> (poses);
+    }
+    static void ply(Writer out, Snapshot s) throws IOException {
+        out.write("ply\nformat ascii 1.0\ncomment confirmed surfels in meters\nelement vertex " + s.xyz.length / 3
+            + "\nproperty float x\nproperty float y\nproperty float z\nproperty float nx\nproperty float ny\nproperty float nz\nend_header\n")
+        ;
+        for (int i = 0; i < s.xyz.length; i += 3) out.write(s.xyz[i] + " " + s.xyz[i + 1] + " " + s.xyz[i + 2] + " " + s.normals[i]
+            + " " + s.normals[i + 1] + " " + s.normals[i + 2] + "\n");
+    }
+    static void csv(Writer out, List<Sample> samples) throws IOException {
+        out.write("timestamp_ns,x_m,y_m,z_m,qx,qy,qz,qw\n");
+        for (Sample s: samples) out.write(s.ns + "," + s.t[0] + "," + s.t[1] + "," + s.t[2] + "," + s.q[0] + "," + s.q[1] + ","
+            + s.q[2] + "," + s.q[3] + "\n");
+    }
 }
