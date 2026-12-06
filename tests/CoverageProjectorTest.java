@@ -1,5 +1,5 @@
 package com.vavin.vl53live;
-/** Confidence is carried onto triangle soup separately and does not change geometry/export data. */
+/** уверенность передаётся вершинам отдельно от геометрии и экспортируемых данных. */
 public class CoverageProjectorTest {
     public static void main(String[] args) {
         float[] xyz = {

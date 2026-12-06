@@ -1,5 +1,5 @@
 package com.vavin.vl53live;
-/** The first real depth frame is red preview, but only confirmed surfels feed the finished model. */
+/** первый кадр даёт красный предпросмотр, но итоговая сетка строится только по подтверждённым точкам. */
 public class CoveragePipelineTest {
     public static void main(String[] args) {
         ScanMap m = new ScanMap();

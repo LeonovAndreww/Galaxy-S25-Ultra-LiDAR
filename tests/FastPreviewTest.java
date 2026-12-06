@@ -1,7 +1,7 @@
 package com.vavin.vl53live;
 
 import java.util.*;
-/** Version 0.12: preview remains cheap; final mesh gets stronger bounded polish. */
+/** предпросмотр остаётся быстрым, а финальная сетка получает усиленное ограниченное сглаживание. */
 public class FastPreviewTest {
     public static void main(String[] args) {
         if (MeshUpdatePolicy.intervalMs(0) != 300 || MeshUpdatePolicy.intervalMs(3000) != 420

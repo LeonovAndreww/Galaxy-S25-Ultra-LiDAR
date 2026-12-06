@@ -1,5 +1,5 @@
 package com.vavin.vl53live;
-/** Fast scan accepts real spatially consistent sweeps without sacrificing static confirmation. */
+/** быстрый режим принимает согласованные проходы, не ослабляя проверку неподвижной сцены. */
 public class FastSweepTest {
     public static void main(String[] args) {
         long time = 100_000_000L;
@@ -22,7 +22,7 @@ public class FastSweepTest {
             time += 66_000_000L;
         }
         if (stopped.size() != 0) throw new AssertionError("stationary scans must still require four observations");
-        // Exact mode uses the original narrow matching radius and 4-observation rule.
+        // точный режим сохраняет узкий радиус объединения и правило четырёх наблюдений.
         ScanMap precise = new ScanMap();
         time = 100_000_000L;
         for (int k = 0; k < 3; k++) {
@@ -32,7 +32,7 @@ public class FastSweepTest {
             time += 66_000_000L;
         }
         if (precise.size() != 0) throw new AssertionError("precise mode confirmed before four observations");
-        // Repeated identical packets are never confirmations, even during motion.
+        // одинаковые пакеты не становятся новыми наблюдениями даже при движении.
         ScanMap repeated = new ScanMap();
         time = 100_000_000L;
         for (int k = 0; k < 9; k++) {

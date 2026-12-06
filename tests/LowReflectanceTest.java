@@ -1,7 +1,7 @@
 package com.vavin.vl53live;
 
 import java.util.*;
-/** Low-return patches may have only two valid adjacent zones: trust only measured depths. */
+/** при слабом отражении могут остаться две соседние зоны; доверяем только измеренной дальности. */
 public class LowReflectanceTest {
     static DepthFrame sparse(long t, int variation) {
         int[] data = new int[468];

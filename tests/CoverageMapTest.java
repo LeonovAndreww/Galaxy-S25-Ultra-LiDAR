@@ -1,5 +1,5 @@
 package com.vavin.vl53live;
-/** An actual repeated sweep, not packet count, is what makes a patch green. */
+/** участок зеленеет от повторных проходов, а не от количества пакетов. */
 public class CoverageMapTest {
     private static void eq(boolean condition, String message) {
         if (!condition) throw new AssertionError(message);
@@ -17,7 +17,7 @@ public class CoverageMapTest {
         coverage.record(p, n, camera, t, 0, 0);
         for (int i = 1; i < 40; i++) coverage.record(p, n, camera, t + i * 80_000_000L, 0, 0);
         eq(coverage.confidence(p, n) == 0, "stationary repeated packets increased quality");
-        // A single short sweep with continuous coverage must not be enough.
+        // одного короткого прохода недостаточно: зелёный ещё нужно заслужить.
         for (int i = 1; i <= 16; i++) {
             float[] moving = {
                 i * .01f, 0, 0
@@ -25,7 +25,7 @@ public class CoverageMapTest {
             coverage.record(p, n, moving, t + 4_000_000_000L + i * 100_000_000L, i * .01f, 0);
         }
         eq(coverage.confidence(p, n) < .5, "one pass incorrectly counted as multiple traversals");
-        // Re-enter the patch after a meaningful path and an actual viewing gap.
+        // возвращаемся к участку после реального перемещения и паузы между наблюдениями.
         for (int pass = 1; pass < 5; pass++) {
             float[] viewpoint = {
                 pass % 2 == 0 ? - .06f: .06f, 0, 0

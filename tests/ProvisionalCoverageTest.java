@@ -1,5 +1,5 @@
 package com.vavin.vl53live;
-/** A first pass may show in red, but is never exported as confirmed geometry. */
+/** первый проход может отобразиться красным, но не попадает в подтверждённую модель. */
 public class ProvisionalCoverageTest {
     public static void main(String[] args) {
         ScanMap map = new ScanMap();

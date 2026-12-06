@@ -1,5 +1,5 @@
 package com.vavin.vl53live;
-/** Smoke performance check: source-indexed projection should remain linear-ish, not O(N^2). */
+/** грубая проверка скорости: проекция должна расти близко к линейной сложности, а не квадратичной. */
 public class CoveragePerformanceTest {
     public static void main(String[] args) {
         int rows = 100, cols = 100, count = rows * cols;
