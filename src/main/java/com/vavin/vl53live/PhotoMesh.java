@@ -109,7 +109,7 @@ final class PhotoMesh {
             if (s > 0) for (int i = 0; i < 3; i++) weight[i] /= s;
         }
     }
-    private static boolean visible(Frame fr, float[] depth, float[] p, float[] out) {
+    static boolean visible(Frame fr, float[] depth, float[] p, float[] out) {
         return fr.project(p[0], p[1], p[2], out) && out[2] <= depth[zi(out[0], out[1])] + .022f;
     }
     private static int sample(Frame f, float x, float y) {
@@ -141,6 +141,19 @@ final class PhotoMesh {
             }
         }
     }
+    static float[] depthBuffer(float[] m, Frame frame) {
+        float[] depth = new float[ZW * ZH];
+        Arrays.fill(depth, Float.POSITIVE_INFINITY);
+        float[] a = new float[3], b = new float[3], c = new float[3];
+        for (int i = 0; i < m.length; i += 12) {
+            if (frame.project(m[i], m[i + 1], m[i + 2], a)
+                && frame.project(m[i + 4], m[i + 5], m[i + 6], b)
+                && frame.project(m[i + 8], m[i + 9], m[i + 10], c))
+                raster(depth, a, b, c);
+        }
+        return depth;
+    }
+
     static Baked bake(float[] m, List<Frame> f) {
         int nf = m.length / 12;
         float[] uv = new float[nf * 6];

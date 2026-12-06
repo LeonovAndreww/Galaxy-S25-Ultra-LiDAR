@@ -31,6 +31,10 @@ import javax.microedition.khronos.opengles.GL10;
 // сводим вместе camera2, arcore и отрисовку. да, слишком много забот для одной activity.
 public final class MainActivity extends Activity {
     private static final String TAG = "VL53TableScan";
+    static final String EXTRA_NEURAL_ASSIST = "neural_assist";
+    private boolean neuralAssist;
+    private TextView neuralLabel;
+    private volatile String neuralState = "Нейросеть: после завершения скана";
     private final CaptureResult.Key< int[]> infoKey = new CaptureResult.Key<> ("samsung.android.control.dofMultiInfo", int[].class);
     private final CaptureResult.Key< int[]> dataKey = new CaptureResult.Key<> ("samsung.android.control.dofMultiData", int[].class);
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -123,7 +127,8 @@ public final class MainActivity extends Activity {
         final FloatBuffer vertices, coverageValues;
         final float[] correction, data;
         volatile PhotoMesh.Baked photo;
-        MeshData(int scan, ScanMap.Snapshot s, boolean finalQuality, boolean fastScan) {
+        MeshData(int scan, ScanMap.Snapshot s, boolean finalQuality, boolean fastScan,
+                java.util.function.UnaryOperator<float[]> assist) {
             this.scan = scan;
             frames = s.frames;
             this.finalQuality = finalQuality;
@@ -131,7 +136,8 @@ public final class MainActivity extends Activity {
             correction = s.bias;
             float step = finalQuality || !fastScan ? SurfaceMesh.STEP: MeshUpdatePolicy.previewStep(s.xyz.length / 3);
             float[] raw = SurfaceMesh.build(s.xyz, s.normals, step);
-            data = MeshPolish.smooth(raw, finalQuality ? 12: fastScan ? 2: 6);
+            float[] polished = MeshPolish.smooth(raw, finalQuality ? 12: fastScan ? 2: 6);
+            data = assist == null ? polished : assist.apply(polished);
             count = data.length / SurfaceMesh.STRIDE;
             area = SurfaceMesh.area(data);
             vertices = ByteBuffer.allocateDirect(Math.max(4, data.length * 4)).order(ByteOrder.nativeOrder()).asFloatBuffer();
@@ -177,7 +183,8 @@ public final class MainActivity extends Activity {
                         ScanMap.Snapshot snap = map.snapshot(!highQuality);
                         builtFrames = snap.frames;
                         if (scanId != id) return;
-                        MeshData made = new MeshData(id, snap, highQuality, rapid);
+                        MeshData made = new MeshData(id, snap, highQuality, rapid,
+                            highQuality && neuralAssist ? mesh -> assistMesh(id, mesh, snap) : null);
                         if (scanId == id) {
                             MeshData prior = meshData;
                             // красный черновик не должен попасть в итоговый просмотр или экспорт.
@@ -227,6 +234,7 @@ public final class MainActivity extends Activity {
                 }
                 );
             }
+            if (neuralLabel != null) neuralLabel.setText(neuralState);
             if (start != null) {
                 start.setVisibility(scanComplete ? View.GONE: View.VISIBLE);
                 start.setText(scanning ? "Завершить сканирование": "Начать сканирование");
@@ -239,13 +247,14 @@ public final class MainActivity extends Activity {
             if (viewButton != null) viewButton.setVisibility(scanComplete ? View.VISIBLE: View.GONE);
             if (export != null) {
                 export.setVisibility(scanComplete ? View.VISIBLE: View.GONE);
-                export.setEnabled(scanComplete);
+                export.setEnabled(scanComplete && !meshBusy.get() && !photoBusy.get());
             }
             ui.postDelayed(this, 220);
         }
     };
     @Override public void onCreate(Bundle b) {
         super.onCreate(b);
+        neuralAssist = getIntent().getBooleanExtra(EXTRA_NEURAL_ASSIST, false);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         getWindow().setStatusBarColor(0xff151515);
         getWindow().setNavigationBarColor(0xff151515);
@@ -334,6 +343,11 @@ public final class MainActivity extends Activity {
         qualityLegend.setGravity(Gravity.CENTER);
         qualityLegend.setVisibility(View.GONE);
         footer.addView(qualityLegend, new LinearLayout.LayoutParams(- 1, dp(22)));
+        if (neuralAssist) {
+            neuralLabel = label(neuralState, 12, 0xffdddddd);
+            neuralLabel.setGravity(Gravity.CENTER);
+            footer.addView(neuralLabel, new LinearLayout.LayoutParams(-1, -2));
+        }
         footer.addView(actions, new LinearLayout.LayoutParams(- 1, - 2));
         start = button(actions, "Начать сканирование",() -> {
             if (scanning) requestFinishScan();
@@ -350,6 +364,29 @@ public final class MainActivity extends Activity {
             Manifest.permission.CAMERA
         }, 7);
     }
+    private float[] assistMesh(int id, float[] mesh, ScanMap.Snapshot snap) {
+        if (id != scanId || Thread.currentThread().isInterrupted()) return mesh;
+        ArrayList<PhotoMesh.Frame> images = photos.snapshot();
+        if (mesh.length == 0 || images.size() < 2) {
+            neuralState = "Нейросеть: недостаточно данных, сохранён LiDAR";
+            return mesh;
+        }
+        try {
+            NeuralDepthAssist.Result result = NeuralDepthAssist.refine(getApplicationContext(), mesh, snap.xyz,
+                images, (done, total) -> {
+                    if (id == scanId) neuralState = "Нейросеть: " + done + "/" + total;
+                });
+            if (id != scanId || Thread.currentThread().isInterrupted()) return mesh;
+            neuralState = result.changed > 0 ? "Нейросеть: уточнено вершин " + result.changed
+                : "Нейросеть: поправки не подтверждены, сохранён LiDAR";
+            return result.mesh;
+        } catch (Exception | LinkageError e) {
+            Log.w(TAG, "Neural assistance unavailable; retaining LiDAR mesh", e);
+            if (id == scanId) neuralState = "Нейросеть недоступна, сохранён LiDAR";
+            return mesh;
+        }
+    }
+
     private void setReview(boolean value) {
         reviewing = value;
         reticle.setVisibility(value ? View.GONE: View.VISIBLE);
@@ -421,6 +458,7 @@ public final class MainActivity extends Activity {
             lastPhotoTry = 0;
             photoCpu = photoGpu = photoMiss = 0;
             photoState = "Нет кадров";
+            neuralState = "Нейросеть: после завершения скана";
             showPhotos = true;
             photos.clear();
             map.clear();
