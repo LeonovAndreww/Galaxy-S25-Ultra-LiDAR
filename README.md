@@ -35,32 +35,22 @@
 
 ## Сборка
 
-Нужны Windows, **JDK 17** и компоненты Android SDK:
+Требования: Windows, JDK 17, Android SDK Platform 35, Build-Tools 35.0.0, Platform-Tools.
 
-- Android SDK Platform 35
-- Android SDK Build-Tools 35.0.0
-- Android SDK Platform-Tools
-
-Компоненты устанавливаются через SDK Manager в Android Studio.
-
-Перед первой сборкой скачай модель из папки проекта в PowerShell:
+Скачивание модели:
 
 ```powershell
 New-Item -ItemType Directory -Force .\build\generated\depthAssets | Out-Null
 curl.exe -L --fail --connect-timeout 15 --progress-bar "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/f7421df/onnx/model.onnx" -o ".\build\generated\depthAssets\depth_anything_v2_small.onnx"
 ```
 
-Затем собери приложение:
+Сборка:
 
 ```powershell
 .\build.cmd
 ```
 
-Если файл отсутствует или SHA-256 не совпадает, `build.cmd` остановится до запуска Gradle. Если модель уже скачана, повторно загружать её не нужно. После удаления папки `build` (в том числе через Gradle `clean`) модель потребуется скачать заново.
-
-Скрипт скачает Gradle 8.9 при необходимости и соберёт отладочный APK в `build\outputs\apk\debug`. Для первой сборки нужны доступ к Maven-репозиториям и, если Gradle ещё не установлен, к серверу его дистрибутивов.
-
-Чтобы установить приложение на телефон с включённой отладкой по USB:
+Установка через ADB:
 
 ```powershell
 $adb = "$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe"
