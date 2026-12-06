@@ -21,38 +21,5 @@ dependencies { implementation 'com.google.ar:core:1.48.0'; implementation 'com.g
 
 dependencies { implementation 'com.microsoft.onnxruntime:onnxruntime-android:1.22.0' }
 
-// Bundle verified weights at build time. The phone never downloads the model.
-def depthAssets = layout.buildDirectory.dir('generated/depthAssets')
-def depthModel = depthAssets.map { it.file('depth_anything_v2_small.onnx') }
-def modelHash = 'afb6a5c28f3b6bf1618c6e43f02073ef9dfdc70e937502d51603e57b0a1df10c'
-android.sourceSets.main.assets.srcDir(depthAssets)
-def prepareDepthModel = tasks.register('prepareDepthModel') {
-    outputs.file(depthModel)
-    inputs.property('sha256', modelHash)
-    doLast {
-        def target = depthModel.get().asFile
-        def hash = { File f ->
-            def md = java.security.MessageDigest.getInstance('SHA-256')
-            f.withInputStream { input ->
-                byte[] buf = new byte[65536]
-                int n
-                while ((n = input.read(buf)) != -1) md.update(buf, 0, n)
-            }
-            md.digest().encodeHex().toString()
-        }
-        if (target.isFile() && hash(target) == modelHash) return
-        target.parentFile.mkdirs()
-        def tmp = new File(target.parentFile, target.name + '.part')
-        try {
-            def conn = new URI('https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/f7421df/onnx/model.onnx').toURL().openConnection()
-            conn.connectTimeout = 30000
-            conn.readTimeout = 120000
-            conn.setRequestProperty('User-Agent', 'Galaxy-S25-Ultra-LiDAR-build')
-            conn.inputStream.withCloseable { input -> tmp.withOutputStream { out -> out << input } }
-            if (hash(tmp) != modelHash) throw new GradleException('Depth Anything V2: SHA-256 mismatch')
-            java.nio.file.Files.move(tmp.toPath(), target.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
-        } finally { tmp.delete() }
-    }
-}
-tasks.named('preBuild').configure { dependsOn(prepareDepthModel) }
-tasks.matching { it.name.startsWith('merge') && it.name.endsWith('Assets') }.configureEach { dependsOn(prepareDepthModel) }
+// Package the locally downloaded model; Gradle does not fetch model weights.
+android.sourceSets.main.assets.srcDir(layout.buildDirectory.dir('generated/depthAssets'))
