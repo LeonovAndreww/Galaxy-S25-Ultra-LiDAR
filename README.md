@@ -40,4 +40,3 @@ $apk = (Get-ChildItem .\build\outputs\apk\debug\*.apk | Select-Object -First 1).
 & $adb install -r $apk
 ```
 
-Исходники находятся в `src/main/java/com/vavin/vl53live/`, тесты - в `tests/`.
