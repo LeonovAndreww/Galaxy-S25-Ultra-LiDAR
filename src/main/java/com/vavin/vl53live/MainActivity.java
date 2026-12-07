@@ -32,6 +32,7 @@ import javax.microedition.khronos.opengles.GL10;
 public final class MainActivity extends Activity {
     private static final String TAG = "VL53TableScan";
     static final String EXTRA_NEURAL_ASSIST = "neural_assist";
+    static final String EXTRA_LEGACY_TOF="legacy_tof";
     private boolean neuralAssist;
     private TextView neuralLabel;
     private volatile String neuralState = "Нейросеть: после завершения скана";
@@ -284,6 +285,7 @@ public final class MainActivity extends Activity {
     @Override public void onCreate(Bundle b) {
         super.onCreate(b);
         neuralAssist = getIntent().getBooleanExtra(EXTRA_NEURAL_ASSIST, false);
+        ZoneGeometry.setLegacy(getIntent().getBooleanExtra(EXTRA_LEGACY_TOF,false));
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         getWindow().setStatusBarColor(0xff151515);
         getWindow().setNavigationBarColor(0xff151515);
@@ -1105,6 +1107,7 @@ public final class MainActivity extends Activity {
                 depths.clear();
                 return;
             }
+            // DepthFrame rotates the ToF matrix into portrait display axes.
             Pose cp = c.getDisplayOrientedPose();
             if (anchor == null || anchorScan != scanId) {
                 anchor = ar.createAnchor(Pose.makeTranslation(cp.getTranslation()));
@@ -1154,6 +1157,7 @@ public final class MainActivity extends Activity {
         synchronized (pairing) {
             if (anchor == null || anchorScan != id || anchor.getTrackingState() != TrackingState.TRACKING
                 || !poses.containsKey(ts)) return;
+            // RGB intrinsics belong to the unrotated physical image, not display coordinates.
             relative = anchor.getPose().inverse().compose(c.getPose());
         }
         float[] t = relative.getTranslation(), q = relative.getRotationQuaternion();
@@ -1192,7 +1196,7 @@ public final class MainActivity extends Activity {
         }
         synchronized (pairing) {
             if (scanning && scanId == id && photos.needed(t, q, ts)) {
-                photos.add(new PhotoMesh.Frame(ts, t, q, f[0] * sx, f[1] * sy, pp[0] * sx, pp[1] * sy, rgb));
+                photos.add(new PhotoMesh.Frame(ts, t, q, f[0] * sx, f[1] * sy, (pp[0]+.5f)*sx-.5f, (pp[1]+.5f)*sy-.5f, rgb));
                 if (cpu) photoCpu++;
                 else photoGpu++;
                 photoState = "RGB: " + photos.size();
@@ -1242,16 +1246,16 @@ public final class MainActivity extends Activity {
             meshProgram = GLES20.glCreateProgram();
             GLES20.glAttachShader(meshProgram, shader(GLES20.GL_VERTEX_SHADER,
                 "attribute vec3 p;attribute float shade;attribute float quality;" +
-                    "attribute vec2 photo;uniform mat4 mvp;varying float light;" +
-                    "varying float confidence;varying vec2 tc;" +
+                    "attribute vec2 photo;uniform mat4 mvp;varying highp float light;" +
+                    "varying highp float confidence;varying highp vec2 tc;" +
                     "void main(){gl_Position=mvp*vec4(p,1.);light=shade;" +
                     "confidence=quality;tc=photo;}"))
             ;
             GLES20.glAttachShader(meshProgram, shader(GLES20.GL_FRAGMENT_SHADER,
-                "precision mediump float;uniform float alpha;" +
+                "precision highp float;uniform float alpha;" +
                     "uniform float textured;uniform float showCoverage;" +
-                    "uniform sampler2D atlas;varying float light;" +
-                    "varying float confidence;varying vec2 tc;" +
+                    "uniform sampler2D atlas;varying highp float light;" +
+                    "varying highp float confidence;varying highp vec2 tc;" +
                     "void main(){float g=.56+.40*light;vec3 col=vec3(g);" +
                     "if(textured>.5&&tc.x>=0.&&tc.y>=0.)col=texture2D(atlas,tc).rgb;" +
                     "if(showCoverage>.5){vec3 red=vec3(.95,.18,.13),yellow=vec3(1.,.79,.09),green=vec3(.12,.87,.29);" +

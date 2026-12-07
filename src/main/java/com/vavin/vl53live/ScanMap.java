@@ -142,13 +142,8 @@ final class ScanMap {
     private static long bucket(float[] p) {
         return packed(cell(p[0]), cell(p[1]), cell(p[2]));
     }
-    static float[] ray(int x, int y, int mm, float fov) {
-        float t = (float) Math.tan(Math.toRadians(fov * .5));
-        float u = ((x + .5f) / 4f - 1) * t, v = ((y + .5f) / 4f - 1) * t;
-        float s = mm * .001f / (float) Math.sqrt(1 + u * u + v * v);
-        return new float[] {
-            u * s, - v * s, - s
-        };
+    static float[] ray(int x,int y,int mm,float fov) {
+        return ZoneGeometry.point(x,y,mm,fov);
     }
     static float[] transform(float[] p, float[] t, float[] q) {
         float x = q[0], y = q[1], z = q[2], w = q[3];

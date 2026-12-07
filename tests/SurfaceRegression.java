@@ -7,12 +7,10 @@ public final class SurfaceRegression {
     }
     private static DepthFrame frame(long time,int jitter,boolean raised) {
         int[] data=new int[468];
-        float t=(float)Math.tan(Math.toRadians(22.5));
         for(int y=0;y<8;y++) for(int x=0;x<8;x++) {
             int i=DepthFrame.index(x,y),u=i%8,v=i/8;
-            double a=((u+.5)/4-1)*t,b=((v+.5)/4-1)*t;
             int z=raised && u>=3 && u<=4 && v>=3 && v<=4?365:400;
-            data[(y*13+x)*4+1]=(int)Math.round((z+jitter)*Math.sqrt(1+a*a+b*b));
+            data[(y*13+x)*4+1]=z+jitter;
         }
         return DepthFrame.decode(new int[]{13,9},data,time);
     }
@@ -109,8 +107,34 @@ public final class SurfaceRegression {
         for(int i=2;i<current.length;i+=4) {min=Math.min(min,current[i]);max=Math.max(max,current[i]);}
         require(max-min<.0001f,"repeated uneven measurements must not corrugate a planar patch");
     }
+    private static void optics() {
+        ZoneGeometry.setLegacy(false);
+        for(int y=0;y<8;y++) for(int x=0;x<8;x++) {
+            float[] p=ScanMap.ray(x,y,400,45),mirror=ScanMap.ray(7-x,y,400,45);
+            require(Math.abs(p[2]+.4f)<1e-6f,"axial range must reconstruct a plane");
+            require(Math.abs(p[0]+mirror[0])<.0002f && Math.abs(p[1]-mirror[1])<.0002f,"zone mirror symmetry");
+        }
+        float[] corner=ScanMap.ray(0,0,400,45);
+        require(Math.abs(corner[0]+.16995f)<.001f && corner[1]>0,"ST corner direction");
+        ZoneGeometry.setLegacy(true);
+        require(ScanMap.ray(0,0,400,45)[2]>-.38f,"legacy radial profile");
+        ZoneGeometry.setLegacy(false);
+    }
+    private static void texture() {
+        int[] red=new int[PhotoMesh.W*PhotoMesh.H],blue=red.clone();
+        java.util.Arrays.fill(red,0xffff0000);java.util.Arrays.fill(blue,0xff0000ff);
+        PhotoMesh.Frame a=new PhotoMesh.Frame(1,new float[3],new float[]{0,0,0,1},350,350,255.5f,191.5f,red);
+        PhotoMesh.Frame b=new PhotoMesh.Frame(2,new float[3],new float[]{0,0,0,1},350,350,255.5f,191.5f,blue);
+        float[] mesh={-.06f,-.06f,-.4f,1,.06f,-.06f,-.4f,1,0,.06f,-.4f,1};
+        PhotoMesh.Baked baked=PhotoMesh.bake(mesh,java.util.Arrays.asList(a,b));
+        require(baked.textured==1,"visible triangle must be textured");
+        require(PhotoMesh.color(baked,0)==0xffff0000,"texture must use one view, not red/blue ghosting");
+        float[] blocker={-1,-1,-.3f,1,1,-1,-.3f,1,0,1,-.3f,1};
+        float[] z=PhotoMesh.depthBuffer(blocker,a);
+        require(!PhotoMesh.visible(a,z,new float[]{0,0,-.4f},new float[3]),"offscreen triangle must still occlude");
+    }
     public static void main(String[] args) {
-        foreground();coverage();incremental();planarRescan();
+        optics();foreground();coverage();incremental();planarRescan();texture();
         System.out.println("Surface regression checks passed");
     }
 }

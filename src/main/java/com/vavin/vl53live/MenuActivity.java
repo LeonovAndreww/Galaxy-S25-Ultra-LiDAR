@@ -38,9 +38,16 @@ public final class MenuActivity extends Activity {
         assist.setTextColor(0xffeeeeee);
         assist.setChecked(false);
         root.addView(assist, new LinearLayout.LayoutParams(-1, -2));
+        CheckBox legacy=new CheckBox(this);
+        legacy.setId(0x10010002);
+        legacy.setText("Прежняя модель геометрии ToF (для сравнения)");
+        legacy.setTextColor(0xffeeeeee);
+        legacy.setChecked(false);
+        root.addView(legacy,new LinearLayout.LayoutParams(-1,-2));
         normal.setOnClickListener(v -> {
             Intent intent = new Intent(this, MainActivity.class);
             intent.putExtra(MainActivity.EXTRA_NEURAL_ASSIST, assist.isChecked());
+            intent.putExtra(MainActivity.EXTRA_LEGACY_TOF,legacy.isChecked());
             startActivity(intent);
         });
         Button macro = new Button(this);

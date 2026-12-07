@@ -18,7 +18,8 @@ final class PhotoCapture {
         ByteBuffer y = p[0].getBuffer(), u = p[1].getBuffer(), v = p[2].getBuffer();
         int[] out = new int[PhotoMesh.W * PhotoMesh.H];
         for (int j = 0; j <PhotoMesh.H; j++) for (int i = 0; i <PhotoMesh.W; i++) {
-            int x = i * im.getWidth() / PhotoMesh.W, yy = j * im.getHeight() / PhotoMesh.H;
+            int x=Math.min(im.getWidth()-1,(int)((i+.5f)*im.getWidth()/PhotoMesh.W)),
+                yy=Math.min(im.getHeight()-1,(int)((j+.5f)*im.getHeight()/PhotoMesh.H));
             int l = val(p[0], y, x, yy), cb = val(p[1], u, x / 2, yy / 2) - 128, cr = val(p[2], v, x / 2, yy / 2) - 128,
                 lum = Math.max(0, l - 16) * 298;
             out[j * PhotoMesh.W + i] = 0xff000000 | clip((lum + 409 * cr + 128) >> 8) << 16 | clip((lum - 100 * cb - 208 * cr

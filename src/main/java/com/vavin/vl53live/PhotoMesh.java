@@ -6,13 +6,14 @@ import java.io.*;
 
 // натягиваем фотографии на геометрию, выбирая ракурсы и пряча швы.
 final class PhotoMesh {
-    static final int W = 256, H = 192, COLS = 8, ROWS = 4, MAX = COLS * ROWS, AW = 2048, AH = 2048;
+    static final int W=512,H=384,MAX=32,AW=3072,AH=3072;
     // кадр содержит позу и параметры проекции, а не просто красивую фотографию.
     static final class Frame {
         final long ts;
         final float[] t, q;
         final float fx, fy, cx, cy;
         final int[] rgb;
+        final float sharpness;
         Frame(long ts, float[] t, float[] q, float fx, float fy, float cx, float cy, int[] rgb) {
             this.ts = ts;
             this.t = t.clone();
@@ -22,8 +23,12 @@ final class PhotoMesh {
             this.cx = cx;
             this.cy = cy;
             this.rgb = rgb;
+            this.sharpness=sharpness(rgb);
         }
-        boolean project(float x, float y, float z, float[] out) {
+        boolean project(float x,float y,float z,float[] out) {
+            return projectUnclipped(x,y,z,out) && out[0]>=0 && out[0]<W-1 && out[1]>=0 && out[1]<H-1;
+        }
+        boolean projectUnclipped(float x, float y, float z, float[] out) {
             // переносим точку из координат якоря в камеру и применяем перспективную проекцию.
             float px = x - t[0], py = y - t[1], pz = z - t[2], qx = - q[0], qy = - q[1], qz = - q[2], qw = q[3];
             float a = 2 * (qy * pz - qz * py), b = 2 * (qz * px - qx * pz), c = 2 * (qx * py - qy * px);
@@ -32,7 +37,7 @@ final class PhotoMesh {
             out[0] = fx * xx / zz + cx;
             out[1] = - fy * yy / zz + cy;
             out[2] = zz;
-            return out[0] >= 1 && out[0]<W - 1 && out[1] >= 1 && out[1]<H - 1;
+            return Float.isFinite(out[0]+out[1]+out[2]);
         }
     }
     private final ArrayList<Frame> frames = new ArrayList<> ();
@@ -45,8 +50,8 @@ final class PhotoMesh {
     synchronized boolean needed(float[] t, float[] q, long ts) {
         if (frames.isEmpty()) return true;
         Frame last = frames.get(frames.size() - 1);
-        if (ts - last.ts < 350_000_000L) return false;
-        for (Frame f: frames) if (ScanMap.distance(t, f.t) < .030f && PoseGate.angle(q, f.q) < 7) return false;
+        if (ts - last.ts < 250_000_000L) return false;
+        for (Frame f: frames) if (ScanMap.distance(t, f.t) < .025f && PoseGate.angle(q, f.q) < 5) return false;
         return true;
     }
     synchronized void add(Frame f) {
@@ -83,200 +88,182 @@ final class PhotoMesh {
             this.faces = faces;
         }
     }
-    private static final int ZW = 64, ZH = 48;
-    private static int zi(float x, float y) {
-        return Math.max(0, Math.min(ZH - 1,(int)(y * ZH / H))) * ZW + Math.max(0, Math.min(ZW - 1,(int)(x * ZW / W)));
+    private static final int ZW=256,ZH=192,TOP=4;
+    private static int zi(float x,float y) {
+        int ix=Math.max(0,Math.min(ZW-1,(int)((x+.5f)*ZW/W)));
+        int iy=Math.max(0,Math.min(ZH-1,(int)((y+.5f)*ZH/H)));
+        return iy*ZW+ix;
     }
-    /** общие веса ракурсов на вершинах и проекция каждого текселя уменьшают швы. */
-    private static final class Views {
-        final int[] ids = {
-            - 1, - 1, - 1
-        };
-        final float[] weight = new float[3];
-        void offer(int id, float w) {
-            for (int i = 0; i < 3; i++) if (w > weight[i]) {
-                for (int j = 2; j > i; j--) {
-                    ids[j] = ids[j - 1];
-                    weight[j] = weight[j - 1];
-                }
-                ids[i] = id;
-                weight[i] = w;
-                break;
-            }
-        }
-        void normalize() {
-            float s = weight[0] + weight[1] + weight[2];
-            if (s > 0) for (int i = 0; i < 3; i++) weight[i] /= s;
-        }
+    private static int luminance(int c) {
+        return (77*((c>>16)&255)+150*((c>>8)&255)+29*(c&255))>>8;
     }
-    static boolean visible(Frame fr, float[] depth, float[] p, float[] out) {
-        return fr.project(p[0], p[1], p[2], out) && out[2] <= depth[zi(out[0], out[1])] + .022f;
-    }
-    private static int sample(Frame f, float x, float y) {
-        int ix = (int) x, iy = (int) y;
-        float u = x - ix, v = y - iy;
-        int a = f.rgb[iy * W + ix], b = f.rgb[iy * W + ix + 1], c = f.rgb[(iy + 1) * W + ix], d = f.rgb[(iy + 1) * W + ix + 1];
-        int color = 0xff000000;
-        for (int shift: new int[] {
-            16, 8, 0
+    private static float sharpness(int[] rgb) {
+        double sum=0;int n=0;
+        for(int y=2;y<H-2;y+=4) for(int x=2;x<W-2;x+=4) {
+            int k=y*W+x,c=luminance(rgb[k]);
+            int lap=4*c-luminance(rgb[k-1])-luminance(rgb[k+1])-luminance(rgb[k-W])-luminance(rgb[k+W]);
+            sum+=Math.min(80,Math.abs(lap));n++;
         }
-        ) {
-            float k = ((a >> shift) & 255) * (1 - u) * (1 - v) + ((b >> shift) & 255) * u * (1 - v) + ((c >> shift) & 255) * (1
-                - u) * v + ((d >> shift) & 255) * u * v;
-            color |= Math.round(k) << shift;
+        return (float)(sum/Math.max(1,n));
+    }
+    static boolean visible(Frame fr,float[] depth,float[] p,float[] out) {
+        if(!fr.project(p[0],p[1],p[2],out)) return false;
+        int idx=zi(out[0],out[1]);
+        float z=depth[idx],tolerance=Math.max(.006f,out[2]*.012f);
+        if(Float.isFinite(z)) return out[2]<=z+tolerance;
+        // A tiny triangle may miss a raster sample. Do not treat a hole in the depth
+        // buffer as an occluder unless neighbouring samples consistently lie in front.
+        int x=idx%ZW,y=idx/ZW,front=0;
+        for(int dy=-1;dy<=1;dy++) for(int dx=-1;dx<=1;dx++) {
+            if(x+dx<0 || x+dx>=ZW || y+dy<0 || y+dy>=ZH) continue;
+            if(depth[(y+dy)*ZW+x+dx]+tolerance<out[2]) front++;
+        }
+        return front<3;
+    }
+    private static int sample(Frame f,float x,float y) {
+        int ix=Math.min(W-2,Math.max(0,(int)x)),iy=Math.min(H-2,Math.max(0,(int)y));
+        float u=ScanMap.clamp(x-ix,0,1),v=ScanMap.clamp(y-iy,0,1);
+        int a=f.rgb[iy*W+ix],b=f.rgb[iy*W+ix+1],c=f.rgb[(iy+1)*W+ix],d=f.rgb[(iy+1)*W+ix+1];
+        int color=0xff000000;
+        for(int shift=0;shift<=16;shift+=8) {
+            float k=((a>>shift)&255)*(1-u)*(1-v)+((b>>shift)&255)*u*(1-v)
+                +((c>>shift)&255)*(1-u)*v+((d>>shift)&255)*u*v;
+            color|=Math.round(k)<<shift;
         }
         return color;
     }
-    private static void addView(int[] ids, float[] weights, int id, float weight) {
-        if (id < 0 || weight <= 0) return;
-        for (int i = 0; i < ids.length; i++) {
-            if (ids[i] == id) {
-                weights[i] += weight;
-                return;
-            }
-            if (ids[i]< 0) {
-                ids[i] = id;
-                weights[i] = weight;
-                return;
-            }
-        }
-    }
-    static float[] depthBuffer(float[] m, Frame frame) {
-        float[] depth = new float[ZW * ZH];
-        Arrays.fill(depth, Float.POSITIVE_INFINITY);
-        float[] a = new float[3], b = new float[3], c = new float[3];
-        for (int i = 0; i < m.length; i += 12) {
-            if (frame.project(m[i], m[i + 1], m[i + 2], a)
-                && frame.project(m[i + 4], m[i + 5], m[i + 6], b)
-                && frame.project(m[i + 8], m[i + 9], m[i + 10], c))
-                raster(depth, a, b, c);
+    static float[] depthBuffer(float[] m,Frame frame) {
+        float[] depth=new float[ZW*ZH];Arrays.fill(depth,Float.POSITIVE_INFINITY);
+        float[] a=new float[3],b=new float[3],c=new float[3];
+        for(int i=0;i<m.length;i+=12) {
+            if((i&4095)==0 && Thread.currentThread().isInterrupted()) break;
+            // Triangles crossing an image boundary still occlude the visible part.
+            if(frame.projectUnclipped(m[i],m[i+1],m[i+2],a)
+                && frame.projectUnclipped(m[i+4],m[i+5],m[i+6],b)
+                && frame.projectUnclipped(m[i+8],m[i+9],m[i+10],c)) raster(depth,a,b,c);
         }
         return depth;
     }
-
-    static Baked bake(float[] m, List<Frame> f) {
-        int nf = m.length / 12;
-        float[] uv = new float[nf * 6];
-        Arrays.fill(uv, - 1);
-        int[] pixels = new int[AW * AH];
-        Arrays.fill(pixels, 0xff909090);
-        if (nf == 0 || f.isEmpty()) return new Baked(uv, pixels, 0, nf);
-        float[][] z = new float[f.size()][ZW * ZH];
-        float[] a = new float[3], b = new float[3], c = new float[3], center = new float[3];
-        for (int k = 0; k < f.size(); k++) {
-            Frame frame = f.get(k);
-            Arrays.fill(z[k], Float.POSITIVE_INFINITY);
-            for (int i = 0; i < m.length; i += 12) {
-                if (!frame.project(m[i], m[i + 1], m[i + 2], a) || !frame.project(m[i + 4], m[i + 5], m[i + 6],
-                    b) || !frame.project(m[i + 8], m[i + 9], m[i + 10], c)) continue;
-                raster(z[k], a, b, c);
-            }
+    private static final float[][] SAMPLES={
+        {1f/3,1f/3,1f/3},{.80f,.10f,.10f},{.10f,.80f,.10f},{.10f,.10f,.80f},
+        {.45f,.45f,.10f},{.45f,.10f,.45f},{.10f,.45f,.45f}
+    };
+    private static void point(float[] out,float[] a,float[] b,float[] c,float u,float v) {
+        for(int j=0;j<3;j++) out[j]=(1-u-v)*a[j]+u*b[j]+v*c[j];
+    }
+    private static float faceScore(Frame fr,float[] depth,float[] a,float[] b,float[] c,float[] n,
+                                   float[] p,float[] proj,float focus) {
+        point(p,a,b,c,1f/3,1f/3);
+        float[] d=ScanMap.sub(fr.t,p);
+        float dist=ScanMap.norm(d),cos=Math.abs(ScanMap.dot(d,n))/Math.max(.001f,dist);
+        if(cos<.30f) return 0;
+        float sum=0;int seen=0;
+        for(float[] w:SAMPLES) {
+            point(p,a,b,c,w[1],w[2]);
+            if(!visible(fr,depth,p,proj)) continue;
+            float edge=Math.min(Math.min(proj[0],W-1-proj[0]),Math.min(proj[1],H-1-proj[1]));
+            sum+=Math.min(1,edge/24f);seen++;
         }
-        MeshPolish.Topology topology = new MeshPolish.Topology(m);
-        topology.normals();
-        Views[] views = new Views[topology.vertices.size()];
-        for (int i = 0; i < views.length; i++) {
-            MeshPolish.Vertex vertex = topology.vertices.get(i);
-            Views v = new Views();
-            views[i] = v;
-            for (int k = 0; k < f.size(); k++) {
-                Frame fr = f.get(k);
-                if (!visible(fr, z[k], vertex.p, center)) continue;
-                float[] delta = ScanMap.sub(fr.t, vertex.p);
-                float dist = ScanMap.norm(delta), cos = Math.abs(ScanMap.dot(delta, vertex.n)) / Math.max(.001f, dist);
-                if (cos < .25f) continue;
-                float margin = Math.min(Math.min(center[0], W - 1 - center[0]), Math.min(center[1], H - 1 - center[1]));
-                float w = cos * cos * cos / Math.max(.05f, dist) * Math.min(1, margin / 18);
-                v.offer(k, w);
-            }
-            v.normalize();
+        if(seen<3) return 0;
+        float fraction=seen/(float)SAMPLES.length;
+        return fraction*fraction*(sum/seen)*cos*cos*cos*focus
+            *(float)Math.sqrt(fr.fx*fr.fy)/Math.max(.08f,dist);
+    }
+    private static void offer(int[] ids,float[] weights,int id,float score) {
+        if(score<=0) return;
+        for(int i=0;i<ids.length;i++) if(score>weights[i]) {
+            for(int j=ids.length-1;j>i;j--) {ids[j]=ids[j-1];weights[j]=weights[j-1];}
+            ids[i]=id;weights[i]=score;return;
         }
-        // выделяем каждому треугольнику uv-область с отступом и проецируем тексели
-        // в 3d, не подменяя перспективу линейной интерполяцией uv.
-        int tile = Math.min(48, AW / (int) Math.ceil(Math.sqrt(nf)));
-        if (tile < 4) return new Baked(uv, pixels, 0, nf);
-        int cols = AW / tile;
-        int textured = 0;
-        int[] ids = new int[9];
-        float[] weights = new float[9], p = new float[3], projection = new float[3];
-        for (int face = 0; face < nf; face++) {
-            if ((face & 127) == 0 && Thread.currentThread().isInterrupted()) break;
-            int at = face * 3;
-            MeshPolish.Vertex va = topology.vertices.get(topology.index[at]), vb = topology.vertices.get(topology.index[at + 1]),
-                vc = topology.vertices.get(topology.index[at + 2]);
-            Views av = views[topology.index[at]], bv = views[topology.index[at + 1]], cv = views[topology.index[at + 2]];
-            if (av.ids[0]< 0 && bv.ids[0]< 0 && cv.ids[0]< 0) continue;
-            for (int j = 0; j < 3; j++) p[j] = (va.p[j] + vb.p[j] + vc.p[j]) / 3;
-            boolean centerVisible = false;
-            for (int k = 0; k < f.size(); k++) if (visible(f.get(k), z[k], p, projection)) {
-                centerVisible = true;
-                break;
+    }
+    static Baked bake(float[] m,List<Frame> f) {
+        int nf=m.length/12;
+        float[] uv=new float[nf*6];Arrays.fill(uv,-1);
+        int[] pixels=new int[AW*AH];Arrays.fill(pixels,0xff909090);
+        if(nf==0 || f.isEmpty()) return new Baked(uv,pixels,0,nf);
+        float[][] z=new float[f.size()][];
+        float[] focus=new float[f.size()];
+        float average=0;
+        for(Frame fr:f) average+=fr.sharpness;
+        average=Math.max(1,average/f.size());
+        for(int k=0;k<f.size();k++) {
+            if(Thread.currentThread().isInterrupted()) return new Baked(uv,pixels,0,nf);
+            z[k]=depthBuffer(m,f.get(k));
+            focus[k]=ScanMap.clamp((f.get(k).sharpness+average)/(2*average),.80f,1.20f);
+        }
+        int tile=Math.min(64,AW/(int)Math.ceil(Math.sqrt(nf)));
+        if(tile<5) return new Baked(uv,pixels,0,nf);
+        int cols=AW/tile,textured=0;
+        if((long)cols*(AH/tile)<nf) return new Baked(uv,pixels,0,nf);
+        int[] ids=new int[TOP];
+        float[] scores=new float[TOP],a=new float[3],b=new float[3],c=new float[3],p=new float[3],proj=new float[3];
+        // Adjacent faces with comparable view quality prefer the same source image.
+        // This is label coherence, not averaging pixels from misaligned photographs.
+        HashMap<String,Integer> edgeView=new HashMap<>();
+        for(int face=0;face<nf;face++) {
+            if((face&127)==0 && Thread.currentThread().isInterrupted()) break;
+            int at=face*12;
+            System.arraycopy(m,at,a,0,3);System.arraycopy(m,at+4,b,0,3);System.arraycopy(m,at+8,c,0,3);
+            float[] n=ScanMap.cross(ScanMap.sub(b,a),ScanMap.sub(c,a));
+            if(!ScanMap.normalize(n)) continue;
+            Arrays.fill(ids,-1);Arrays.fill(scores,0);
+            String[] edges={edgeKey(a,b),edgeKey(b,c),edgeKey(c,a)};
+            for(int k=0;k<f.size();k++) {
+                float score=faceScore(f.get(k),z[k],a,b,c,n,p,proj,focus[k]);
+                if(score<=0) continue;
+                int same=0;
+                for(String e:edges) if(Objects.equals(edgeView.get(e),k)) same++;
+                offer(ids,scores,k,score*(1+.10f*same));
             }
-            if (!centerVisible) continue;
-            int tx = face % cols * tile, ty = face / cols * tile;
-            float span = tile - 3;
-            int valid = 0;
-            for (int y = 0; y < tile; y++) for (int x = 0; x < tile; x++) {
-                float u = Math.max(0, Math.min(1,(x - 1) / span)), v = Math.max(0, Math.min(1,(y - 1) / span));
-                if (u + v > 1) {
-                    float sum = u + v;
-                    u /= sum;
-                    v /= sum;
-                }
-                float w = 1 - u - v;
-                Arrays.fill(ids, - 1);
-                Arrays.fill(weights, 0);
-                for (int j = 0; j < 3; j++) {
-                    addView(ids, weights, av.ids[j], w * av.weight[j]);
-                    addView(ids, weights, bv.ids[j], u * bv.weight[j]);
-                    addView(ids, weights, cv.ids[j], v * cv.weight[j]);
-                }
-                for (int j = 0; j < 3; j++) p[j] = w * va.p[j] + u * vb.p[j] + v * vc.p[j];
-                float r = 0, g = 0, bl = 0, total = 0;
-                for (int j = 0; j < ids.length && ids[j] >= 0; j++) {
-                    int k = ids[j];
-                    Frame fr = f.get(k);
-                    if (!visible(fr, z[k], p, projection)) continue;
-                    int rgb = sample(fr, projection[0], projection[1]);
-                    float weight = weights[j];
-                    r += weight * ((rgb >> 16) & 255);
-                    g += weight * ((rgb >> 8) & 255);
-                    bl += weight * (rgb & 255);
-                    total += weight;
-                }
-                if (total > 0) {
-                    pixels[(ty + y) * AW + tx + x] = 0xff000000 |(Math.round(r / total) << 16) |(Math.round(g
-                        / total) << 8) | Math.round(bl / total);
-                    valid++;
+            if(ids[0]<0) continue;
+            int tx=face%cols*tile,ty=face/cols*tile;
+            // Gutter texels are projected to the nearest point of the same triangle.
+            float span=tile-3;
+            int valid=0,interior=0,insideValid=0;
+            for(int y=0;y<tile;y++) for(int x=0;x<tile;x++) {
+                float u=ScanMap.clamp((x-1)/span,0,1),v=ScanMap.clamp((y-1)/span,0,1);
+                boolean inside=x>=1 && y>=1 && x<=tile-2 && y<=tile-2 && u+v<=1.00001f;
+                if(inside) interior++;
+                if(u+v>1) {float s=u+v;u/=s;v/=s;}
+                point(p,a,b,c,u,v);
+                // The whole triangle has a primary view. Other views are used only
+                // for a genuinely invisible texel, never averaged into a ghost image.
+                for(int j=0;j<TOP && ids[j]>=0;j++) {
+                    int k=ids[j];Frame fr=f.get(k);
+                    if(!visible(fr,z[k],p,proj)) continue;
+                    pixels[(ty+y)*AW+tx+x]=sample(fr,proj[0],proj[1]);
+                    valid++;if(inside) insideValid++;break;
                 }
             }
-            if (valid == 0) continue;
-            int base = face * 6;
-            uv[base] = (tx + 1.5f) / AW;
-            uv[base + 1] = (ty + 1.5f) / AH;
-            uv[base + 2] = (tx + 1.5f + span) / AW;
-            uv[base + 3] = uv[base + 1];
-            uv[base + 4] = uv[base];
-            uv[base + 5] = (ty + 1.5f + span) / AH;
+            if(valid==0 || insideValid<Math.max(1,(int)(interior*.60f))) continue;
+            for(String edge:edges) edgeView.put(edge,ids[0]);
+            int base=face*6;
+            uv[base]=(tx+1.5f)/AW;uv[base+1]=(ty+1.5f)/AH;
+            uv[base+2]=(tx+1.5f+span)/AW;uv[base+3]=uv[base+1];
+            uv[base+4]=uv[base];uv[base+5]=(ty+1.5f+span)/AH;
             textured++;
         }
-        return new Baked(uv, pixels, textured, nf);
+        return new Baked(uv,pixels,textured,nf);
     }
-    private static void raster(float[] z, float[] a, float[] b, float[] c) {
-        float ax = a[0] * ZW / W, ay = a[1] * ZH / H, bx = b[0] * ZW / W, by = b[1] * ZH / H, cx = c[0] * ZW / W,
-            cy = c[1] * ZH / H;
-        float d = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy);
-        if (Math.abs(d) < 1e-6) return;
-        int l = Math.max(0,(int) Math.floor(Math.min(ax, Math.min(bx, cx)))), r = Math.min(ZW - 1,(int) Math.ceil(Math.max(ax,
-            Math.max(bx, cx)))), t = Math.max(0,(int) Math.floor(Math.min(ay, Math.min(by, cy)))), bot = Math.min(ZH
-            - 1,(int) Math.ceil(Math.max(ay, Math.max(by, cy))))
-        ;
-        for (int y = t; y <= bot; y++) for (int x = l; x <= r; x++) {
-            float u = ((by - cy) * (x + .5f - cx) + (cx - bx) * (y + .5f - cy)) / d, v = ((cy - ay) * (x + .5f - cx) + (ax - cx)
-                * (y + .5f - cy)) / d, w = 1 - u - v;
-            if (Math.min(u, Math.min(v, w)) >= 0) {
-                float depth = 1 / (u / a[2] + v / b[2] + w / c[2]);
-                z[y * ZW + x] = Math.min(z[y * ZW + x], depth);
+    private static String edgeKey(float[] a,float[] b) {
+        String x=SeamJoin.id(a),y=SeamJoin.id(b);
+        return x.compareTo(y)<0?x+"/"+y:y+"/"+x;
+    }
+    private static void raster(float[] z,float[] a,float[] b,float[] c) {
+        float ax=(a[0]+.5f)*ZW/W,ay=(a[1]+.5f)*ZH/H,bx=(b[0]+.5f)*ZW/W,by=(b[1]+.5f)*ZH/H,
+            cx=(c[0]+.5f)*ZW/W,cy=(c[1]+.5f)*ZH/H;
+        float d=(by-cy)*(ax-cx)+(cx-bx)*(ay-cy);
+        if(Math.abs(d)<1e-6f || !Float.isFinite(d)) return;
+        int l=Math.max(0,(int)Math.floor(Math.min(ax,Math.min(bx,cx)))),
+            r=Math.min(ZW-1,(int)Math.ceil(Math.max(ax,Math.max(bx,cx)))),
+            t=Math.max(0,(int)Math.floor(Math.min(ay,Math.min(by,cy)))),
+            bot=Math.min(ZH-1,(int)Math.ceil(Math.max(ay,Math.max(by,cy))));
+        for(int y=t;y<=bot;y++) for(int x=l;x<=r;x++) {
+            float u=((by-cy)*(x+.5f-cx)+(cx-bx)*(y+.5f-cy))/d,
+                v=((cy-ay)*(x+.5f-cx)+(ax-cx)*(y+.5f-cy))/d,w=1-u-v;
+            if(Math.min(u,Math.min(v,w))>=0) {
+                float depth=1/(u/a[2]+v/b[2]+w/c[2]);
+                z[y*ZW+x]=Math.min(z[y*ZW+x],depth);
             }
         }
     }

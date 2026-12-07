@@ -69,7 +69,7 @@ final class DepthQuality {
             float[] p = all[i];
             if (p == null) continue;
             int x = i % 8, y = i / 8;
-            float range = ScanMap.norm(p), pitch = range * (float) Math.tan(Math.toRadians(fov / 2)) / 4;
+            float range=ScanMap.norm(p),pitch=ZoneGeometry.pitch(x,y,f.mm[i],fov);
             float reach = Math.max(.020f, pitch * 2.35f), tol = Math.max(.008f, range * .035f);
             float[][] neighbours = new float[8][];
             int n = 0;
