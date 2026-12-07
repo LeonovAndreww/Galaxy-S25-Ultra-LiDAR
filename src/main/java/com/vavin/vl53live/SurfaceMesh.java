@@ -7,7 +7,7 @@ import java.io.*;
 // строим треугольники из подтверждённых измерений. пустоту стараемся не выдавать за геометрию.
 final class SurfaceMesh {
     static final int STRIDE = 4;
-    static final float STEP = .006f, LINK = .100f, MAX_EDGE = .098f, MAX_CIRCLE = .060f;
+    static final float STEP = .004f, LINK = .080f, MAX_EDGE = .075f, MAX_CIRCLE = .044f;
     private static long key(int x, int y, int z) {
         return ((x & 0x1fffffL) << 42) |((y & 0x1fffffL) << 21) |(z & 0x1fffffL);
     }

@@ -13,9 +13,9 @@ final class MeshUpdatePolicy {
         return 1100;
     }
     static float previewStep(int confirmed) {
-        if (confirmed < 2500) return .0075f;
-        if (confirmed < 7500) return .009f;
-        if (confirmed < 15000) return .011f;
-        return .014f;
+        if (confirmed < 2500) return .005f;
+        if (confirmed < 7500) return .0065f;
+        if (confirmed < 15000) return .008f;
+        return .010f;
     }
 }

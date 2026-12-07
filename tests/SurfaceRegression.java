@@ -261,8 +261,39 @@ public final class SurfaceRegression {
         require(baked.textured==3&&baked.uv[12]>=0,"every triangle must have texture coordinates");
         require(PhotoMesh.color(baked,8)==0xff445566,"unobserved tile receives surface color, not grey stripes");
     }
+    private static void detailAndSpikes(){
+        float[] mesh={0,0,0,1,.08f,0,0,1,0,.08f,0,1,.08f,0,0,1,.08f,.08f,0,1,0,.08f,0,1};
+        ScanMap.Snapshot s=snapshot(new float[0],new float[0]);
+        float[] red=new float[6],green={1,1,1,1,1,1};
+        MeshDetail.Result rough=MeshDetail.apply(mesh,red,s),fine=MeshDetail.apply(mesh,green,s);
+        require(fine.mesh.length>rough.mesh.length,"green mesh must be denser");
+        require(Math.abs(SurfaceMesh.area(fine.mesh)-SurfaceMesh.area(mesh))<1e-6,"subdivision preserves area");
+        for(float g:fine.coverage)require(g==1,"shared coverage remains stable");
+        MeshDetail.Result mixed=MeshDetail.apply(mesh,new float[]{1,1,1,1,0,1},s);
+        MeshPolish.Topology topology=new MeshPolish.Topology(mixed.mesh);
+        java.util.HashMap<Long,Integer> edges=new java.util.HashMap<>();
+        for(int i=0;i<topology.index.length;i+=3)for(int j=0;j<3;j++){
+            int a=topology.index[i+j],b=topology.index[i+(j+1)%3];
+            long k=((long)Math.min(a,b)<<32)|(Math.max(a,b)&0xffffffffL);
+            edges.merge(k,1,Integer::sum);
+        }
+        for(java.util.Map.Entry<Long,Integer> e:edges.entrySet()){
+            require(e.getValue()<=2,"subdivision must remain manifold");
+            if(e.getValue()!=1)continue;
+            float[] a=topology.vertices.get((int)(e.getKey()>>>32)).p,b=topology.vertices.get((int)(long)e.getKey()).p;
+            boolean exterior=(Math.abs(a[0])<1e-6&&Math.abs(b[0])<1e-6)||(Math.abs(a[1])<1e-6&&Math.abs(b[1])<1e-6)
+                ||(Math.abs(a[0]-.08f)<1e-6&&Math.abs(b[0]-.08f)<1e-6)||(Math.abs(a[1]-.08f)<1e-6&&Math.abs(b[1]-.08f)<1e-6);
+            require(exterior,"no T junction or crack on shared diagonal");
+        }
+        float[] fan={0,0,.05f,1,-.025f,-.025f,0,1,.025f,-.025f,0,1,
+            0,0,.05f,1,.025f,-.025f,0,1,.025f,.025f,0,1,
+            0,0,.05f,1,.025f,.025f,0,1,-.025f,.025f,0,1,
+            0,0,.05f,1,-.025f,.025f,0,1,-.025f,-.025f,0,1};
+        MeshPolish.Topology t=new MeshPolish.Topology(fan);SpikeFilter.apply(t,3);
+        require(Math.abs(t.vertices.get(t.index[0]).p[2])<.004f,"isolated pyramid must flatten");
+    }
     public static void main(String[] args) {
-        optics();extrinsics();persistentPlane();foreground();coverage();incremental();planarRescan();texture();meshUnify();coverageQuality();protectedMesh();internalHole();textureCompletion();
+        optics();extrinsics();persistentPlane();foreground();coverage();incremental();planarRescan();texture();meshUnify();coverageQuality();protectedMesh();internalHole();textureCompletion();detailAndSpikes();
         System.out.println("Surface regression checks passed");
     }
 }

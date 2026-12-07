@@ -156,6 +156,34 @@ final class MeshUnify {
         if(Math.abs(ScanMap.dot(gap,na))>.012f||Math.abs(ScanMap.dot(gap,nb))>.012f)return null;
         return new Pair(a.a,a.b,c,d,dist);
     }
+    private static float[] closeCorners(float[] mesh){
+        MeshPolish.Topology t=new MeshPolish.Topology(mesh);t.normals();
+        float[][] p=positions(t);ArrayList<Edge> boundary=boundary(t);
+        HashMap<Integer,ArrayList<Edge>> links=new HashMap<>();
+        for(Edge e:boundary){links.computeIfAbsent(e.a,k->new ArrayList<>()).add(e);links.computeIfAbsent(e.b,k->new ArrayList<>()).add(e);}
+        Output out=new Output(mesh.length);
+        for(int i=0;i<t.index.length;i+=3)out.add(t.index[i],t.index[i+1],t.index[i+2],p,false);
+        for(Map.Entry<Integer,ArrayList<Edge>> entry:links.entrySet()){
+            int a=entry.getKey();ArrayList<Edge> es=entry.getValue();
+            for(int i=0;i<es.size();i++)for(int j=i+1;j<es.size();j++){
+                Edge e=es.get(i),f=es.get(j);int b=e.a==a?e.b:e.a,c=f.a==a?f.b:f.a;
+                if(b==c||b==f.c||c==e.c)continue;
+                if(out.edges.getOrDefault(edge(a,b),0)!=1||out.edges.getOrDefault(edge(a,c),0)!=1||out.edges.getOrDefault(edge(b,c),0)>=2)continue;
+                float ab=ScanMap.distance(p[a],p[b]),ac=ScanMap.distance(p[a],p[c]),bc=ScanMap.distance(p[b],p[c]);
+                if(Math.max(ab,Math.max(ac,bc))>.045f||bc>1.3f*Math.max(ab,ac))continue;
+                // Both existing faces must lie on the opposite side of their
+                // respective edges: never cap a convex exterior corner.
+                float[] abv=ScanMap.sub(p[b],p[a]),acv=ScanMap.sub(p[c],p[a]);
+                float[] normal=ScanMap.cross(abv,acv);if(!ScanMap.normalize(normal))continue;
+                if(Math.abs(ScanMap.dot(normal,t.vertices.get(b).n))<.55f||Math.abs(ScanMap.dot(normal,t.vertices.get(c).n))<.55f)continue;
+                float side1=ScanMap.dot(ScanMap.cross(abv,ScanMap.sub(p[e.c],p[a])),normal);
+                float side2=ScanMap.dot(ScanMap.cross(acv,ScanMap.sub(p[f.c],p[a])),normal);
+                if(side1>=-1e-8f||side2<=1e-8f)continue;
+                out.add(a,b,c,p,true);
+            }
+        }
+        return out.result();
+    }
     static float[] repair(float[] mesh){
         if(mesh.length==0)return mesh;
         float[] welded=splitJunctions(weld(mesh));
@@ -188,7 +216,7 @@ final class MeshUnify {
         }
         // Re-index after hole filling to remove duplicate triangles and reject
         // degenerate caps. The measured exterior remains an open boundary.
-        float[] filled=HoleFill.fill(out.result());
+        float[] filled=HoleFill.fillInterior(closeCorners(closeCorners(out.result())));
         MeshPolish.Topology finalMesh=new MeshPolish.Topology(filled);
         Output clean=new Output(filled.length);
         float[][] finalPositions=positions(finalMesh);

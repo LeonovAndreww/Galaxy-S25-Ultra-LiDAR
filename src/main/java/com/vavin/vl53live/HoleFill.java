@@ -98,14 +98,15 @@ final class HoleFill {
         float[] u=ScanMap.cross(Math.abs(normal[1])<.9f?new float[]{0,1,0}:new float[]{1,0,0},normal);
         if(!ScanMap.normalize(u))return;
         float[] v=ScanMap.cross(normal,u);
-        double[][] xy=new double[n][];float radius=0,height=0;
+        double[][] xy=new double[n][];float radius=0,height=0,minAgreement=1;
         for(int i=0;i<n;i++){
             xy[i]=project(p[i],origin,u,v);
             radius=Math.max(radius,ScanMap.distance(p[i],origin));
             height=Math.max(height,Math.abs(ScanMap.dot(ScanMap.sub(p[i],origin),normal)));
-            if(Math.abs(ScanMap.dot(loop.get(i).n,normal))<.55f)return;
+            minAgreement=Math.min(minAgreement,Math.abs(ScanMap.dot(loop.get(i).n,normal)));
         }
-        if(height>Math.max(.018f,radius*.18f))return;
+        if(radius>.070f&&minAgreement<.55f)return;
+        if(height>Math.max(.025f,radius*.22f))return;
         double area=0;
         for(int i=0;i<n;i++){double[] a=xy[i],b=xy[(i+1)%n];area+=a[0]*b[1]-a[1]*b[0];}
         if(Math.abs(area)<1e-8)return;

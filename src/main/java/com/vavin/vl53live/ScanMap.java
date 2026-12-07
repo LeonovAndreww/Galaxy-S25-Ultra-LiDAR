@@ -291,7 +291,7 @@ final class ScanMap {
         return false;
     }
     private Point establishedSurface(float[] p,float[] n,float plane) {
-        Point anchor=find(p,n,.040f,plane,true);
+        Point anchor=find(p,n,.012f,plane,true);
         if(anchor==null) return null;
         int x=cell(anchor.p[0]),y=cell(anchor.p[1]),z=cell(anchor.p[2]);
         int support=0;float sum=0,weights=0;
@@ -587,7 +587,7 @@ final class ScanMap {
             }
         }
         // на неподвижной сцене сохраняем радиус объединения 8 мм.
-        float tangentRadius = clamp(.008f + motionSpeed * .18f, .008f, .025f);
+        float tangentRadius=clamp(.0045f+motionSpeed*.065f,.0045f,.012f);
         boolean fastReliable = fastScan && motionSpeed >= .070f && valid >= 24;
         serial++;
         lastKey = new Sample(f.timeNs, t, q);
@@ -619,7 +619,11 @@ final class ScanMap {
             float h=dot(sub(measured[i],anchor.position()),anchor.normal());
             float agreement=dot(normals[i],anchor.normal());
             if(Math.abs(h)<=.012f && (agreement>=.65f||Math.abs(h)<=.007f)){
-                reuse[i]=anchor;
+                float[] d=sub(measured[i],anchor.position());
+                float lateral=Math.max(0,dot(d,d)-h*h);
+                // A compatible measurement in a new small cell adds measured detail.
+                // Keep noisy normals confined to the already confirmed anchor.
+                if(lateral<=.006f*.006f||agreement<.82f||quality.tentative[i])reuse[i]=anchor;
                 if(agreement<.82f||quality.tentative[i])planeTentative[i]=true;
                 continue;
             }
@@ -718,7 +722,7 @@ final class ScanMap {
                 rejected++;
             }
             // повторное измерение противоречит уже подтверждённой поверхности.
-            else if (occupied(p, .006f)) {
+            else if (occupied(p, .0035f)) {
                 rejected++;
             }
             else if (total <LIMIT) {

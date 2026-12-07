@@ -126,7 +126,7 @@ public final class MainActivity extends Activity {
         final boolean finalQuality, rapid;
         final double area;
         final FloatBuffer vertices, coverageValues;
-        final float[] correction,data,referenceMesh,referencePoints,referenceNormals,coverageArray;
+        final float[] correction,data,baseData,baseCoverage,referenceMesh,referencePoints,referenceNormals,coverageArray;
         volatile PhotoMesh.Baked photo;
         MeshData(int scan, ScanMap.Snapshot s, boolean finalQuality, boolean fastScan,MeshData previous,
                 java.util.function.UnaryOperator<float[]> assist) {
@@ -141,7 +141,7 @@ public final class MainActivity extends Activity {
                 && !SurfaceRefinement.hasExpansion(previous.referencePoints,previous.referenceNormals,s);
             float[] polished,coverageFloor=null;
             if(refine) {
-                polished=SurfaceRefinement.refine(previous.data,previous.referenceMesh,s);
+                polished=SurfaceRefinement.refine(previous.baseData,previous.referenceMesh,s);
                 referenceMesh=previous.referenceMesh;
                 referencePoints=previous.referencePoints;
                 referenceNormals=previous.referenceNormals;
@@ -156,33 +156,40 @@ public final class MainActivity extends Activity {
                 if(previous!=null && previous.scan==scan && !previous.finalQuality
                     && previous.referencePoints.length>=36 && previous.count>0) {
                     // Expand the stable mesh instead of replacing its green interior.
-                    float[] old=SurfaceRefinement.refine(previous.data,previous.referenceMesh,s);
-                    StableMesh.Result retained=StableMesh.preserve(polished,old,previous.coverageArray);
-                    polished=MeshUnify.repair(StableMesh.removeOverlap(retained.mesh));
-                    SurfaceRefinement.Transfer transfer=SurfaceRefinement.preserveExpansion(polished,old,previous.coverageArray);
-                    coverageFloor=transfer.coverage;
+                    float[] old=SurfaceRefinement.refine(previous.baseData,previous.referenceMesh,s);
+                    StableMesh.Result retained=StableMesh.preserve(polished,old,previous.baseCoverage);
+                    polished=StableMesh.removeOverlap(retained.mesh);
+                    if(!finalQuality){
+                        polished=PlaneMap.constrain(MeshPolish.smooth(MeshUnify.repair(polished),3),s.planes);
+                        coverageFloor=SurfaceRefinement.preserveExpansion(polished,old,previous.baseCoverage).coverage;
+                    }
+                } else if(!finalQuality){
+                    polished=PlaneMap.constrain(MeshPolish.smooth(MeshUnify.repair(polished),3),s.planes);
                 }
                 referenceMesh=polished;
                 referencePoints=java.util.Arrays.copyOf(s.xyz,s.confirmed*3);
                 referenceNormals=java.util.Arrays.copyOf(s.normals,s.confirmed*3);
             }
-            if(refine) polished=PlaneMap.constrain(polished,s.planes);
+            if(refine) polished=PlaneMap.constrain(MeshPolish.smooth(polished,0),s.planes);
             if(finalQuality){
                 polished=MeshUnify.repair(StableMesh.removeOverlap(polished));
                 polished=HoleFill.fillInterior(StableMesh.removeOverlap(polished));
                 polished=PlaneMap.constrain(MeshPolish.smooth(polished,10),s.planes);
             }
             float[] finished=assist==null?polished:PlaneMap.constrain(assist.apply(polished),s.planes);
-            data=finalQuality?HoleFill.fillInterior(StableMesh.removeOverlap(finished)):finished;
+            baseData=finalQuality?PlaneMap.constrain(MeshPolish.smooth(HoleFill.fillInterior(StableMesh.removeOverlap(finished)),3),s.planes):finished;
+            baseCoverage=CoverageProjector.project(baseData,s.xyz,s.normals,s.coverage);
+            if(refine&&previous.baseCoverage!=null&&previous.baseCoverage.length==baseCoverage.length)
+                for(int i=0;i<baseCoverage.length;i++)baseCoverage[i]=Math.max(baseCoverage[i],previous.baseCoverage[i]);
+            if(coverageFloor!=null&&coverageFloor.length==baseCoverage.length)
+                for(int i=0;i<baseCoverage.length;i++)baseCoverage[i]=Math.max(baseCoverage[i],coverageFloor[i]);
+            MeshDetail.Result detail=MeshDetail.apply(baseData,baseCoverage,s);
+            data=PlaneMap.constrain(detail.mesh,s.planes);
+            coverageArray=finalQuality?null:detail.coverage;
             count = data.length / SurfaceMesh.STRIDE;
             area = SurfaceMesh.area(data);
             vertices = ByteBuffer.allocateDirect(Math.max(4, data.length * 4)).order(ByteOrder.nativeOrder()).asFloatBuffer();
             vertices.put(data).flip();
-            coverageArray=finalQuality?null:CoverageProjector.project(data,s.xyz,s.normals,s.coverage);
-            if(refine && previous.coverageArray!=null && previous.coverageArray.length==coverageArray.length)
-                for(int i=0;i<coverageArray.length;i++) coverageArray[i]=Math.max(coverageArray[i],previous.coverageArray[i]);
-            if(coverageArray!=null && coverageFloor!=null && coverageFloor.length==coverageArray.length)
-                for(int i=0;i<coverageArray.length;i++) coverageArray[i]=Math.max(coverageArray[i],coverageFloor[i]);
             coverageValues=coverageArray==null?null:buffer(coverageArray);
         }
     }
@@ -525,21 +532,8 @@ public final class MainActivity extends Activity {
         }
         setReview(false);
     }
-    // перед завершением проверяем покрытие: красные участки ещё не стали достоверной моделью.
     private void requestFinishScan() {
-        if (!scanning) return;
-        CoverageMap.Summary state = map.coverageSummary();
-        if (state.enough()) {
-            finishScan();
-            return;
-        }
-        String message = state.patches == 0 ? "Нет подтверждённых измерений. Продолжить сканирование?": "Подтверждено "
-            + state.percentage() + "% участков. Зелёный цвет означает 5 независимых согласованных наблюдений с проверкой остаточной ошибки. "
-            + "Повторно проведи телефоном над красными и жёлтыми областями, меняя направление или ракурс. "
-            + "Рекомендуется не менее 80% зелёной поверхности. Завершить сейчас?";
-        new android.app.AlertDialog.Builder(this).setTitle("Недостаточно данных").setMessage(message).setNegativeButton("Продолжить",(d, w) -> {
-        }
-        ).setPositiveButton("Завершить всё равно",(d, w) -> finishScan()).show();
+        if(scanning)finishScan();
     }
     private void finishScan() {
         boolean was = scanning;

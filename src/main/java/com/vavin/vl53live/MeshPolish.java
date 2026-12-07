@@ -128,9 +128,11 @@ final class MeshPolish {
             protect(t,next);
             for (int i=0;i<n;i++) t.vertices.get(i).p=next[i];
         }
+        SpikeFilter.apply(t,passes>=9?3:2);
         // финальная обработка ищет устойчивые локальные плоскости вокруг выбросов.
         // обычный bilateral-фильтр бережёт отдельные горы как «детали» — исправляем эту любезность.
         if (passes >= 9) PlanarMeshRefine.refine(t);
+        if(passes>=9)SpikeFilter.apply(t,2);
         t.normals();
         float[] light = new float[n];
         for (int i = 0; i < n; i++) {

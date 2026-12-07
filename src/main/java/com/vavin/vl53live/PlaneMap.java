@@ -7,7 +7,7 @@ import java.util.*;
  * A new plane needs three coherent frame fits; distinct relief is kept in ScanMap.
  */
 final class PlaneMap {
-    static final float STEP=.015f;
+    static final float STEP=.008f;
     private static final float FOOT=.05f, INLIER=.012f;
     private static final int MIN=8, MAX_PLANES=96;
     private final ArrayList<Plane> planes=new ArrayList<>();
@@ -51,7 +51,7 @@ final class PlaneMap {
             ScanMap.Point exact=cells.get(key(i,j));
             if(exact!=null) return exact;
             ScanMap.Point best=null;
-            float limit=.0105f*.0105f;
+            float limit=.0055f*.0055f;
             for(int dx=-1;dx<=1;dx++) for(int dy=-1;dy<=1;dy++) {
                 ScanMap.Point q=cells.get(key(i+dx,j+dy));
                 if(q==null) continue;
