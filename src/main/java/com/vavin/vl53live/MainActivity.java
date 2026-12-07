@@ -132,7 +132,7 @@ public final class MainActivity extends Activity {
     private volatile int attemptedScan = - 1, attemptedFrames = - 1;
     private volatile boolean attemptedFinal;
     private static final class MeshData {
-        final int scan,frames,count,confirmed,planeEpoch;
+        final int scan,frames,count,confirmed,planeEpoch,edgeRevision;
         final boolean finalQuality, rapid;
         final double area;
         final FloatBuffer vertices, coverageValues;
@@ -146,7 +146,7 @@ public final class MainActivity extends Activity {
                 java.util.function.UnaryOperator<float[]> assist,java.util.function.BiConsumer<Integer,String> progress) {
             this.scan = scan;
             frames = s.frames;
-            confirmed=s.confirmed;planeEpoch=s.planeEpoch;
+            confirmed=s.confirmed;planeEpoch=s.planeEpoch;edgeRevision=s.edgeRevision;
             this.finalQuality = finalQuality;
             this.rapid = fastScan;
             correction = s.bias;
@@ -166,6 +166,7 @@ public final class MainActivity extends Activity {
                     raw=PlaneMap.constrain(assist.apply(raw),s.planes);
                 }
                 progress.accept(32,"Объёмная ретопология");
+                raw=EdgeRefinement.clip(raw,null,s.planes).mesh;
                 data=FinalRetopology.build(raw,value->progress.accept(32+value*38/100,"Объёмная ретопология"));
                 if(data.length==0)throw new IllegalStateException("Не удалось построить поверхность");
                 baseData=data;referenceMesh=data;referencePoints=s.xyz;referenceNormals=s.normals;
@@ -228,8 +229,9 @@ public final class MainActivity extends Activity {
             if(coverageFloor!=null&&coverageFloor.length==baseCoverage.length)
                 for(int i=0;i<baseCoverage.length;i++)baseCoverage[i]=Math.max(baseCoverage[i],coverageFloor[i]);
             MeshDetail.Result detail=MeshDetail.apply(baseData,baseCoverage,s);
-            data=detail.mesh==baseData?baseData:PlaneMap.constrain(MeshPolish.smooth(detail.mesh,2),s.planes);
-            coverageArray=finalQuality?null:detail.coverage;
+            float[] dense=detail.mesh==baseData?baseData:PlaneMap.constrain(MeshPolish.smooth(detail.mesh,2),s.planes);
+            EdgeRefinement.Result clipped=EdgeRefinement.clip(dense,detail.coverage,s.planes);
+            data=clipped.mesh;coverageArray=clipped.coverage;
             count = data.length / SurfaceMesh.STRIDE;
             area = SurfaceMesh.area(data);
             vertices = ByteBuffer.allocateDirect(Math.max(4, data.length * 4)).order(ByteOrder.nativeOrder()).asFloatBuffer();
@@ -282,6 +284,7 @@ public final class MainActivity extends Activity {
                             MeshData prior = meshData;
                             // красный черновик не должен попасть в итоговый просмотр или экспорт.
                             if(highQuality){meshData=made;ui.post(()->{if(scanId==id&&reviewing)fitReview(made.data,4);});}
+                            else if(prior!=null&&prior.scan==id&&prior.edgeRevision!=made.edgeRevision&&made.count>0)meshData=made;
                             else if (prior!=null && prior.scan==id && prior.planeEpoch!=made.planeEpoch
                                 && SurfaceMesh.usableReplacement(prior.area*.85,made.area)) meshData=made;
                             else if (SurfaceMesh.usableReplacement(prior != null && prior.scan == id ?(highQuality ?

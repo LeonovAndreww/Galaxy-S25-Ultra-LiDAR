@@ -103,6 +103,7 @@ final class ScanMap {
         final float[] xyz, normals, path, bias, coverage;
         final int frames, pending, merged, rejected, registered, confirmed;
         final int planeEpoch;
+        int edgeRevision;
         final PlaneMap.View[] planes;
         final float travel, correction;
         final Sample latest;
@@ -137,6 +138,8 @@ final class ScanMap {
     private final ArrayList<Sample> poses = new ArrayList<> ();
     private Sample latest, lastPath, lastKey;
     private DepthFrame lastDepth;
+    private long lastEdgeNs;
+    private int edgeRevision;
     private int frames, serial, total, confirmedCount, merged, rejected, registered;
     private float travel, correction;
     private float[] bias = new float[3];
@@ -146,7 +149,7 @@ final class ScanMap {
         planes.clear();
         poses.clear();
         latest = lastPath = lastKey = null;
-        lastDepth = null;
+        lastDepth = null;lastEdgeNs=0;edgeRevision=0;
         frames = serial = total = confirmedCount = merged = rejected = registered = 0;
         travel = correction = 0;
         conflicts = 0;
@@ -608,6 +611,17 @@ final class ScanMap {
         lastConflictNs = 0;
         lastAlignment=alignmentLength;
         if(alignmentLength>0) camera=sum(camera,localAlignment);
+        // Sample only coherent depth steps at <=3 Hz; never carve surfels.
+        if(planes.epoch()>0&&f.timeNs-lastEdgeNs>=EdgeRefinement.INTERVAL){
+            lastEdgeNs=f.timeNs;
+            float[][] raw=new float[64][];boolean[] good=new boolean[64];
+            for(int i=0;i<64;i++)if(f.mm[i]>=near&&f.mm[i]<=Math.max(far,1800)){
+                raw[i]=transform(extrinsics.point(ray(i%8,i/8,f.mm[i],fov)),t,q);
+                if(alignmentLength>0)raw[i]=sum(raw[i],localAlignment);
+                good[i]=quality.points[i]!=null&&!quality.tentative[i];
+            }
+            if(EdgeRefinement.observe(planes,raw,normals,good,f.mm,camera,f.timeNs)){edgeRevision++;frames++;}
+        }
         // Protect established surfaces before plane detection, so a noisy
         // repeated observation cannot create a competing fitted plane.
         Point[] reuse=new Point[64];boolean[] novel=new boolean[64],planeTentative=quality.tentative.clone();
@@ -783,8 +797,9 @@ final class ScanMap {
         }
         int j = 0;
         for (Sample p: poses) for (float v: p.t) path[j++] = v;
-        return new Snapshot(xyz, normal, path, grade, frames, travel, latest, total - confirmedCount, merged, rejected, registered,
+        Snapshot snapshot=new Snapshot(xyz, normal, path, grade, frames, travel, latest, total - confirmedCount, merged, rejected, registered,
             correction,bias,confirmedCount,planes.epoch(),planes.snapshot());
+        snapshot.edgeRevision=edgeRevision;return snapshot;
     }
     synchronized ArrayList<Sample> samples() {
         return new ArrayList<> (poses);

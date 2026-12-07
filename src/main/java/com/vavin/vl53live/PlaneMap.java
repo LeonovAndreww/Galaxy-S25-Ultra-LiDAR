@@ -25,6 +25,7 @@ final class PlaneMap {
         final float[] origin,n,u,v;
         final HashSet<Long> footprint=new HashSet<>();
         final HashMap<Long,ScanMap.Point> cells=new HashMap<>();
+        final EdgeRefinement.Track edges=new EdgeRefinement.Track();
         float a,b,c; // h(u,v)=a*u+b*v+c, stable chart origin
         int frames,last,revision;
         boolean active;
@@ -216,14 +217,20 @@ final class PlaneMap {
         if(p.plane!=null) p.plane.cells.remove(p.planeKey,p);
     }
 
+    ArrayList<Plane> activePlanes(){
+        ArrayList<Plane> out=new ArrayList<>();
+        for(Plane p:planes)if(p.active&&p.cells.size()>=12)out.add(p);
+        return out;
+    }
     /** Immutable render snapshot. Coverage is limited to measured UV cells. */
     static final class View {
         final float[] origin,u,v,n,normal;
         final float a,b,c;
+        final EdgeRefinement.Cut[] cuts;
         final HashSet<Long> cells=new HashSet<>();
         View(Plane p) {
             origin=p.origin.clone();u=p.u.clone();v=p.v.clone();n=p.n.clone();
-            normal=p.normal().clone();a=p.a;b=p.b;c=p.c;
+            normal=p.normal().clone();a=p.a;b=p.b;c=p.c;cuts=p.edges.snapshot();
             for(Map.Entry<Long,ScanMap.Point> e:p.cells.entrySet()) if(e.getValue().confirmed) cells.add(e.getKey());
         }
         float residual(float[] p) {

@@ -339,8 +339,30 @@ public final class SurfaceRegression {
         }
         for(int n:edges.values())require(n==2,"volume reconstruction must produce a closed mesh");
     }
+    private static void edgeRefinement(){
+        PlaneMap map=new PlaneMap();float[][] p=new float[64][],n=new float[64][];boolean[] tentative=new boolean[64],good=new boolean[64];
+        for(int i=0;i<64;i++){p[i]=new float[]{(i%8)*.015f,(i/8)*.015f,-.4f};n[i]=new float[]{0,0,1};}
+        PlaneMap.Plane plane=null;
+        for(int i=1;i<=3;i++)plane=map.observe(p,n,tentative,i)[0];
+        require(plane!=null,"plane ready for silhouette");
+        for(int i=0;i<64;i++){ScanMap.Point a=new ScanMap.Point(p[i],n[i],3,1);a.confirmed=true;plane.cells.put(plane.sampleKey(p[i]),a);}
+        float[] a={.075f,0,-.4f},b={.075f,.105f,-.4f},c={.090f,0,-.4f},d={.090f,.105f,-.4f},e={.13f,0,-.4f},f={.13f,.105f,-.4f};
+        for(int i=0;i<4;i++){
+            float[] camera={i*.022f,0,0};long ns=1L+i*400_000_000L;
+            plane.edges.vote(plane,a,b,c,d,e,f,camera,ns);
+            plane.edges.finish(plane,p,good,camera,ns);
+            if(i<3)require(plane.edges.snapshot().length==0,"one noisy observation must not clip");
+        }
+        require(plane.edges.snapshot().length==1,"repeated outer edge clips");
+        float[] mesh={.075f,0,-.4f,1,.105f,0,-.4f,1,.075f,.03f,-.4f,1};
+        EdgeRefinement.Result result=EdgeRefinement.clip(mesh,new float[]{1,1,1},map.snapshot());
+        require(result.mesh.length>0&&SurfaceMesh.area(result.mesh)<SurfaceMesh.area(mesh),"partial edge retained");
+        require(plane.cells.size()==64,"edge correction never deletes plane samples");
+        float[] interior={.015f,.015f,-.4f,1,.045f,.015f,-.4f,1,.015f,.045f,-.4f,1};
+        require(java.util.Arrays.equals(EdgeRefinement.clip(interior,null,map.snapshot()).mesh,interior),"interior remains untouched");
+    }
     public static void main(String[] args) {
-        optics();extrinsics();persistentPlane();foreground();coverage();incremental();planarRescan();texture();meshUnify();coverageQuality();protectedMesh();internalHole();textureCompletion();detailAndSpikes();waveRegression();branchedHoles();retopology();
+        optics();extrinsics();persistentPlane();foreground();coverage();incremental();planarRescan();texture();meshUnify();coverageQuality();protectedMesh();internalHole();textureCompletion();detailAndSpikes();waveRegression();branchedHoles();retopology();edgeRefinement();
         System.out.println("Surface regression checks passed");
     }
 }
