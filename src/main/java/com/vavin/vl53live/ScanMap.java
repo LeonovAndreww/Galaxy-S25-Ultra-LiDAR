@@ -102,8 +102,9 @@ final class ScanMap {
     static final class Snapshot {
         final float[] xyz, normals, path, bias, coverage;
         final int frames, pending, merged, rejected, registered, confirmed;
-        final int planeEpoch;
+        final int planeEpoch,carveRevision;
         final PlaneMap.View[] planes;
+        final FreeSpaceMap.View freeSpace;
         final float travel, correction;
         final Sample latest;
         Snapshot(float[] xyz, float[] normals, float[] path, float[] coverage, int frames, float travel, Sample latest,
@@ -112,7 +113,11 @@ final class ScanMap {
         }
         Snapshot(float[] xyz,float[] normals,float[] path,float[] coverage,int frames,float travel,Sample latest,
             int pending,int merged,int rejected,int registered,float correction,float[] bias,int confirmed,int planeEpoch,PlaneMap.View[] planes) {
-            this.planeEpoch=planeEpoch;this.planes=planes;
+            this(xyz,normals,path,coverage,frames,travel,latest,pending,merged,rejected,registered,correction,bias,confirmed,planeEpoch,planes,0,FreeSpaceMap.View.EMPTY);
+        }
+        Snapshot(float[] xyz,float[] normals,float[] path,float[] coverage,int frames,float travel,Sample latest,
+            int pending,int merged,int rejected,int registered,float correction,float[] bias,int confirmed,int planeEpoch,PlaneMap.View[] planes,int carveRevision,FreeSpaceMap.View freeSpace){
+            this.planeEpoch=planeEpoch;this.planes=planes;this.carveRevision=carveRevision;this.freeSpace=freeSpace;
             this.confirmed=confirmed;
             this.coverage = coverage;
             this.bias = bias.clone();
@@ -132,6 +137,9 @@ final class ScanMap {
     private final HashMap<Long, ArrayList<Point>> grid = new HashMap<> ();
     private final CoverageMap coverage = new CoverageMap();
     private final PlaneMap planes=new PlaneMap();
+    private final FreeSpaceMap freeSpace=new FreeSpaceMap();
+    private final float[] boundsMin={Float.POSITIVE_INFINITY,Float.POSITIVE_INFINITY,Float.POSITIVE_INFINITY};
+    private final float[] boundsMax={Float.NEGATIVE_INFINITY,Float.NEGATIVE_INFINITY,Float.NEGATIVE_INFINITY};
     private SensorExtrinsics extrinsics=SensorExtrinsics.IDENTITY;
     synchronized void setExtrinsics(SensorExtrinsics value) {extrinsics=value;}
     private final ArrayList<Sample> poses = new ArrayList<> ();
@@ -143,7 +151,8 @@ final class ScanMap {
     synchronized void clear() {
         grid.clear();
         coverage.clear();
-        planes.clear();
+        planes.clear();freeSpace.clear();
+        Arrays.fill(boundsMin,Float.POSITIVE_INFINITY);Arrays.fill(boundsMax,Float.NEGATIVE_INFINITY);
         poses.clear();
         latest = lastPath = lastKey = null;
         lastDepth = null;
@@ -273,6 +282,7 @@ final class ScanMap {
         Point front=find(p,n,.028f,.055f,true);
         if(front==null) return false;
         float[] fp=front.position(),fn=front.normal();
+        if(!FreeSpaceMap.crosses(camera,p,fp,.008f))return false;
         if(dot(sub(p,fp),fn)>=-minDepth) return false;
         float[] view=sub(camera,fp);
         if(dot(view,fn)<.40f*norm(view)) return false;
@@ -370,6 +380,32 @@ final class ScanMap {
         }
         return support>=4;
     }
+    private boolean nearGeometry(float[] p){
+        for(int j=0;j<3;j++)if(p[j]<boundsMin[j]-.060f||p[j]>boundsMax[j]+.060f)return false;
+        int x=cell(p[0]),y=cell(p[1]),z=cell(p[2]);
+        // A 25 mm bucket neighbourhood also covers interpolated faces between
+        // samples. Do not accumulate irrelevant free space in front of the scan.
+        for(int dx=-1;dx<=1;dx++)for(int dy=-1;dy<=1;dy++)for(int dz=-1;dz<=1;dz++){
+            ArrayList<Point> list=grid.get(packed(x+dx,y+dy,z+dz));
+            if(list==null)continue;
+            for(Point a:list){
+                if(!a.confirmed)continue;
+                float[] ap=a.position(),n=a.normal();
+                float vx=p[0]-ap[0],vy=p[1]-ap[1],vz=p[2]-ap[2];
+                if(vx*vx+vy*vy+vz*vz>.045f*.045f)continue;
+                if(Math.abs(vx*n[0]+vy*n[1]+vz*n[2])<=.014f)return true;
+            }
+        }
+        return false;
+    }
+    private void carve(){
+        ArrayList<Point> removed=new ArrayList<>();
+        for(ArrayList<Point> list:grid.values())for(Point point:list)if(freeSpace.empty(point.position()))removed.add(point);
+        for(Point point:removed){
+            if(point.confirmed)coverage.invalidate(point.position(),point.normal());
+            removePoint(point);
+        }
+    }
     private boolean occupied(float[] p, float radius) {
         int x = cell(p[0]), y = cell(p[1]), z = cell(p[2]);
         float r2 = radius * radius;
@@ -383,11 +419,16 @@ final class ScanMap {
         }
         return false;
     }
+    private void extendBounds(float[] p){
+        for(int j=0;j<3;j++){boundsMin[j]=Math.min(boundsMin[j],p[j]);boundsMax[j]=Math.max(boundsMax[j],p[j]);}
+    }
     private void insert(Point a) {
+        extendBounds(a.p);
         grid.computeIfAbsent(bucket(a.p), k -> new ArrayList<> ()).add(a);
         total++;
     }
     private void move(Point a, long old) {
+        extendBounds(a.p);
         long k = bucket(a.p);
         if (k == old) return;
         ArrayList<Point> list = grid.get(old);
@@ -496,7 +537,7 @@ final class ScanMap {
             if (old == null) continue;
             float[] on=old.normal();
             float r=dot(sub(world[i],old.position()),on);
-            if (Math.abs(r) > .028f) continue;
+            if (Math.abs(r) > .014f) continue;
             float w = Math.min(1, .012f / Math.max(.0001f, Math.abs(r)));
             residual[count] = r;
             ns[count++] = on;
@@ -554,6 +595,19 @@ final class ScanMap {
     int overlapBadCount() {
         return overlapBad;
     }
+    private void observeFreeSpace(DepthFrame f,DepthQuality.Result rayQuality,float[] t,float[] q,
+            float[] camera,float fov,float[] shift,float[][] raw,boolean[] reliable){
+        if(confirmedCount<6&&freeSpace.revision()==0)return;
+        if(rayQuality.valid<6)return;
+        for(int i=0;i<64;i++)if(FreeSpaceMap.reliable(f,rayQuality,i)){
+            reliable[i]=true;
+            raw[i]=transform(extrinsics.point(ray(i%8,i/8,f.mm[i],fov)),t,q);
+            if(shift!=null)raw[i]=sum(raw[i],shift);
+        }
+        int before=freeSpace.revision();
+        freeSpace.observe(camera,raw,reliable,f.timeNs,this::nearGeometry);
+        if(freeSpace.revision()!=before)carve();
+    }
     synchronized int add(DepthFrame f, float[] t, float[] q, int near, int far, float fov, boolean filterFlags) {
         return add(f, t, q, near, far, fov, filterFlags, true);
     }
@@ -563,6 +617,12 @@ final class ScanMap {
             if (dt < 15_000_000L || (f.sameValues(lastDepth) && distance(t,lastKey.t)<.006f && PoseGate.angle(q,lastKey.q)<1.5f)) return 0;
         }
         DepthQuality.Result quality = DepthQuality.inspect(f, near, far, fov);
+        // A reliable wall return beyond the selected scan range can disprove a
+        // foreground edge without adding that wall to the reconstructed model.
+        int evidenceFar=Math.max(far,1800);
+        boolean distant=false;
+        if(confirmedCount>=6||freeSpace.revision()>0)for(int mm:f.mm)if(mm>far&&mm<=evidenceFar){distant=true;break;}
+        DepthQuality.Result rayQuality=distant?DepthQuality.inspect(f,near,evidenceFar,fov):quality;
         float[][] world = new float[64][], normals = new float[64][];
         int valid = quality.valid;
         float[] camera=extrinsics.origin(t,q);
@@ -573,7 +633,15 @@ final class ScanMap {
             normals[i]=transform(extrinsics.direction(quality.normals[i]),new float[3],q);
             normalize(normals[i]);
         }
-        if (valid < 6) return 0;
+        if(valid<6){
+            if(rayQuality.valid>=6&&(confirmedCount>=6||freeSpace.revision()>0)){
+                serial++;lastKey=new Sample(f.timeNs,t,q);lastDepth=f;
+                int before=freeSpace.revision();
+                observeFreeSpace(f,rayQuality,t,q,camera,fov,null,new float[64][],new boolean[64]);
+                if(freeSpace.revision()!=before)frames++;
+            }
+            return 0;
+        }
         // при движении матрицы 8x8 повторов в одной физической точке меньше.
         // учитываем движение вдоль поверхности, чтобы связать три независимых
         // наблюдения без необходимости держать телефон над одной точкой.
@@ -598,22 +666,40 @@ final class ScanMap {
         float[] localAlignment = alignObservation(world,normals,valid);
         float alignmentLength=norm(localAlignment);
         if(alignmentLength>0) for(int i=0;i<64;i++) if(world[i]!=null) world[i]=sum(world[i],localAlignment);
-        if (!consistent(world, normals, valid, quality.center)) {
-            rejected += valid;
-            conflicts = (lastConflictNs > 0 && f.timeNs - lastConflictNs <= 350_000_000L) ? conflicts + 1: 1;
-            lastConflictNs = f.timeNs;
+        boolean consistentPose=consistent(world,normals,valid,quality.center);
+        if(!consistentPose){
+            // A local depth contradiction is useful evidence if the pose is
+            // still anchored by other matching measured points. A wholly
+            // inconsistent frame is not allowed to erase the scene.
+            int anchors=0;
+            for(int i=0;i<64;i++){
+                if(world[i]==null||!FreeSpaceMap.reliable(f,quality,i))continue;
+                Point a=find(world[i],normals[i],.016f,.010f,true);
+                if(a!=null)anchors++;
+            }
+            if(anchors<6){
+                rejected+=valid;
+                conflicts=(lastConflictNs>0&&f.timeNs-lastConflictNs<=350_000_000L)?conflicts+1:1;
+                lastConflictNs=f.timeNs;return 0;
+            }
+        }
+        conflicts=0;lastConflictNs=0;lastAlignment=alignmentLength;
+        if(alignmentLength>0)camera=sum(camera,localAlignment);
+        int oldCarveRevision=freeSpace.revision();
+        boolean[] reliable=new boolean[64];float[][] raw=new float[64][];
+        observeFreeSpace(f,rayQuality,t,q,camera,fov,alignmentLength>0?localAlignment:null,raw,reliable);
+        if(!consistentPose){
+            rejected+=valid;
+            if(freeSpace.revision()!=oldCarveRevision)frames++;
             return 0;
         }
-        conflicts = 0;
-        lastConflictNs = 0;
-        lastAlignment=alignmentLength;
-        if(alignmentLength>0) camera=sum(camera,localAlignment);
         // Protect established surfaces before plane detection, so a noisy
         // repeated observation cannot create a competing fitted plane.
         Point[] reuse=new Point[64];boolean[] novel=new boolean[64],planeTentative=quality.tentative.clone();
         float[][] measured=world.clone();
         for(int i=0;i<64;i++){
             if(measured[i]==null)continue;
+            if(freeSpace.empty(measured[i])||(raw[i]!=null&&freeSpace.empty(raw[i]))){world[i]=null;rejected++;continue;}
             Point anchor=stableAnchor(measured[i],camera);
             if(anchor==null)continue;
             float h=dot(sub(measured[i],anchor.position()),anchor.normal());
@@ -628,6 +714,9 @@ final class ScanMap {
                 continue;
             }
             if(!stableSupport(anchor,measured[i]))continue;
+            // Background beside a foreground edge is not occluded merely
+            // because its normal projection falls near the old plane.
+            if(h<-.012f&&reliable[i]&&!FreeSpaceMap.crosses(camera,raw[i],anchor.position(),.008f))continue;
             if(foregroundCluster(i,measured,normals,quality.tentative,anchor)){
                 novel[i]=true;planeTentative[i]=true;
             }else{
@@ -667,6 +756,7 @@ final class ScanMap {
             }
             PlaneMap.Plane plane=assigned[i];
             if(plane!=null) {
+                if(freeSpace.empty(plane.project(p))){rejected++;continue;}
                 long key=plane.sampleKey(p);
                 Point old=plane.sample(p);
                 if(old==null) old=adoptCell(plane,key,p);
@@ -734,7 +824,7 @@ final class ScanMap {
             }
         }
         if (serial % 4 == 0) expire();
-        if (accepted > 0) frames++;
+        if (accepted > 0||freeSpace.revision()!=oldCarveRevision) frames++;
         return accepted;
     }
     synchronized float[] correctionVector() {
@@ -784,7 +874,7 @@ final class ScanMap {
         int j = 0;
         for (Sample p: poses) for (float v: p.t) path[j++] = v;
         return new Snapshot(xyz, normal, path, grade, frames, travel, latest, total - confirmedCount, merged, rejected, registered,
-            correction,bias,confirmedCount,planes.epoch(),planes.snapshot());
+            correction,bias,confirmedCount,planes.epoch(),planes.snapshot(),freeSpace.revision(),freeSpace.snapshot());
     }
     synchronized ArrayList<Sample> samples() {
         return new ArrayList<> (poses);

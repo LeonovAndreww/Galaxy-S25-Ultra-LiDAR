@@ -162,6 +162,21 @@ final class DepthQuality {
             valid++;
             error += r;
         }
+        // A zone straddling a depth discontinuity is not a reliable planar
+        // anchor unless it has same-depth neighbours of its own.
+        for(int i=0;i<64;i++){
+            if(points[i]==null)continue;
+            int x=i%8,y=i/8,d=f.mm[i],same=0,jumps=0;
+            for(int dy=-1;dy<=1;dy++)for(int dx=-1;dx<=1;dx++){
+                if((dx==0&&dy==0)||x+dx<0||x+dx>=8||y+dy<0||y+dy>=8)continue;
+                int j=(y+dy)*8+x+dx;
+                if(all[j]==null)continue;
+                int diff=Math.abs(f.mm[j]-d);
+                if(diff<=Math.max(18,d*.04f))same++;
+                if(diff>=Math.max(35,d*.10f))jumps++;
+            }
+            if(jumps>0&&same<2)tentative[i]=true;
+        }
         return new Result(points, normals, tentative, valid, center, raw, valid == 0 ? 1: error / valid);
     }
     static final class Guide {

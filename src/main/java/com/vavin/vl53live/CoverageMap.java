@@ -85,6 +85,15 @@ final class CoverageMap {
         cells.clear();
         size = 0;
     }
+    void invalidate(float[] p,float[] n){
+        int x=cell(p[0]),y=cell(p[1]),z=cell(p[2]);
+        for(int dx=-1;dx<=1;dx++)for(int dy=-1;dy<=1;dy++)for(int dz=-1;dz<=1;dz++){
+            long k=key(x+dx,y+dy,z+dz);ArrayList<Patch> list=cells.get(k);if(list==null)continue;
+            int before=list.size();
+            list.removeIf(a->Math.abs(ScanMap.dot(a.n,n))>.75f&&ScanMap.distance(a.p,p)<.014f);
+            size-=before-list.size();if(list.isEmpty())cells.remove(k);
+        }
+    }
     private static int cell(float x) {
         return (int) Math.floor(x / CELL);
     }
