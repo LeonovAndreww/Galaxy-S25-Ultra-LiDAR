@@ -40,8 +40,7 @@ final class FinalRetopology {
         }
         return area;
     }
-    static float[] build(float[] mesh,IntConsumer progress){return build(mesh,FreeSpaceMap.View.EMPTY,progress);}
-    static float[] build(float[] mesh,FreeSpaceMap.View freeSpace,IntConsumer progress){
+    static float[] build(float[] mesh,IntConsumer progress){
         if(mesh.length==0)return mesh;
         float[] lo={Float.POSITIVE_INFINITY,Float.POSITIVE_INFINITY,Float.POSITIVE_INFINITY};
         float[] hi={Float.NEGATIVE_INFINITY,Float.NEGATIVE_INFINITY,Float.NEGATIVE_INFINITY};
@@ -54,7 +53,7 @@ final class FinalRetopology {
             check();
             while(gridSize(lo,hi,step)>MAX_GRID)step*=1.22f;
             Grid g=new Grid(lo,hi,step);
-            float[] result=rebuild(mesh,g,freeSpace,progress);
+            float[] result=rebuild(mesh,g,progress);
             if(result!=null&&result.length>0)return result;
             step*=1.30f;
         }
@@ -63,7 +62,7 @@ final class FinalRetopology {
     private static double gridSize(float[] lo,float[] hi,float s){
         double size=1;for(int j=0;j<3;j++)size*=Math.ceil((hi[j]-lo[j])/s)+13;return size;
     }
-    private static float[] rebuild(float[] mesh,Grid g,FreeSpaceMap.View freeSpace,IntConsumer progress){
+    private static float[] rebuild(float[] mesh,Grid g,IntConsumer progress){
         byte[] a=new byte[g.size],b=new byte[g.size];
         // Rasterize each triangle densely enough to avoid gaps between samples.
         for(int i=0;i<mesh.length;i+=12){
@@ -88,23 +87,10 @@ final class FinalRetopology {
             check();blur(g,field,scratch,pass%3);float[] t=field;field=scratch;scratch=t;
             progress.accept(48+pass*3);
         }
-        carveField(g,field,freeSpace);
         keepLargest(g,field);
         fillCavities(g,field);
-        carveField(g,field,freeSpace);
-        if(!freeSpace.cells.isEmpty())keepLargest(g,field);
         progress.accept(69);
         return extract(g,field,progress);
-    }
-    private static void carveField(Grid g,float[] field,FreeSpaceMap.View freeSpace){
-        if(freeSpace.cells.isEmpty())return;
-        for(int z=1;z<g.nz-1;z++){
-            check();
-            for(int y=1;y<g.ny-1;y++)for(int x=1;x<g.nx-1;x++){
-                int k=g.index(x,y,z);
-                if(field[k]>0&&freeSpace.empty(g.origin[0]+x*g.step,g.origin[1]+y*g.step,g.origin[2]+z*g.step))field[k]=0;
-            }
-        }
     }
     private static void morph(Grid g,byte[] in,byte[] out,boolean dilate){
         Arrays.fill(out,(byte)0);

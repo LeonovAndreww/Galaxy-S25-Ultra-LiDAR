@@ -132,7 +132,7 @@ public final class MainActivity extends Activity {
     private volatile int attemptedScan = - 1, attemptedFrames = - 1;
     private volatile boolean attemptedFinal;
     private static final class MeshData {
-        final int scan,frames,count,confirmed,planeEpoch,carveRevision;
+        final int scan,frames,count,confirmed,planeEpoch;
         final boolean finalQuality, rapid;
         final double area;
         final FloatBuffer vertices, coverageValues;
@@ -146,18 +146,16 @@ public final class MainActivity extends Activity {
                 java.util.function.UnaryOperator<float[]> assist,java.util.function.BiConsumer<Integer,String> progress) {
             this.scan = scan;
             frames = s.frames;
-            confirmed=s.confirmed;planeEpoch=s.planeEpoch;carveRevision=s.carveRevision;
+            confirmed=s.confirmed;planeEpoch=s.planeEpoch;
             this.finalQuality = finalQuality;
             this.rapid = fastScan;
             correction = s.bias;
             if(finalQuality){
                 progress.accept(5,"Подготовка измерений");
                 float[] raw=SurfaceMesh.build(s.xyz,s.normals,SurfaceMesh.STEP);
-                raw=s.freeSpace.trim(raw,null).mesh;
                 if(previous!=null&&previous.scan==scan&&previous.baseData.length>0){
-                    FreeSpaceMap.Trim prior=s.freeSpace.trim(previous.baseData,previous.baseCoverage);
-                    if(raw.length==0&&carveRevision==previous.carveRevision)raw=prior.mesh;
-                    else if(prior.mesh.length>0)raw=StableMesh.preserve(raw,prior.mesh,prior.coverage).mesh;
+                    if(raw.length==0||SurfaceMesh.area(raw)<SurfaceMesh.area(previous.baseData)*.70)raw=previous.baseData;
+                    else raw=StableMesh.preserve(raw,previous.baseData,previous.baseCoverage).mesh;
                 }
                 if(raw.length==0)throw new IllegalStateException("Недостаточно измерений для построения модели");
                 progress.accept(12,"Сглаживание и заполнение отверстий");
@@ -168,8 +166,7 @@ public final class MainActivity extends Activity {
                     raw=PlaneMap.constrain(assist.apply(raw),s.planes);
                 }
                 progress.accept(32,"Объёмная ретопология");
-                raw=s.freeSpace.trim(raw,null).mesh;
-                data=FinalRetopology.build(raw,s.freeSpace,value->progress.accept(32+value*38/100,"Объёмная ретопология"));
+                data=FinalRetopology.build(raw,value->progress.accept(32+value*38/100,"Объёмная ретопология"));
                 if(data.length==0)throw new IllegalStateException("Не удалось построить поверхность");
                 baseData=data;referenceMesh=data;referencePoints=s.xyz;referenceNormals=s.normals;
                 baseCoverage=new float[data.length/4];coverageArray=null;coverageValues=null;
@@ -180,15 +177,14 @@ public final class MainActivity extends Activity {
                 return;
             }
             boolean refine=previous!=null && previous.scan==scan && !previous.finalQuality
-                && previous.count>0 && previous.rapid==fastScan && previous.planeEpoch==planeEpoch && previous.carveRevision==carveRevision && previous.referencePoints.length>=36
+                && previous.count>0 && previous.rapid==fastScan && previous.planeEpoch==planeEpoch && previous.referencePoints.length>=36
                 && !SurfaceRefinement.hasExpansion(previous.referencePoints,previous.referenceNormals,s);
             float[] polished,coverageFloor=null;
             if(refine) {
                 float[] moved=SurfaceRefinement.refine(previous.baseData,previous.referenceMesh,s);
                 moved=PlaneMap.constrain(MeshPolish.smooth(moved,0),s.planes);
-                float[] filled=HoleFill.fillInterior(moved);
-                float[] patched=s.freeSpace.trim(filled,null).mesh;
-                if(patched!=filled||filled.length!=moved.length){
+                float[] patched=HoleFill.fillInterior(moved);
+                if(patched.length!=moved.length){
                     // Local topology repair extends the old surface; it never
                     // replaces the surviving faces or discards their confidence.
                     polished=patched;
@@ -212,33 +208,28 @@ public final class MainActivity extends Activity {
                     && previous.referencePoints.length>=36 && previous.count>0) {
                     // Expand the stable mesh instead of replacing its green interior.
                     float[] old=SurfaceRefinement.refine(previous.baseData,previous.referenceMesh,s);
-                    FreeSpaceMap.Trim prior=s.freeSpace.trim(old,previous.baseCoverage);
-                    polished=s.freeSpace.trim(polished,null).mesh;
-                    StableMesh.Result retained=StableMesh.preserve(polished,prior.mesh,prior.coverage);
+                    StableMesh.Result retained=StableMesh.preserve(polished,old,previous.baseCoverage);
                     polished=StableMesh.removeOverlap(retained.mesh);
                     if(!finalQuality){
                         polished=repairPreview(polished,s.planes);
-                        polished=s.freeSpace.trim(polished,null).mesh;
-                        coverageFloor=SurfaceRefinement.preserveExpansion(polished,prior.mesh,prior.coverage).coverage;
+                        coverageFloor=SurfaceRefinement.preserveExpansion(polished,old,previous.baseCoverage).coverage;
                     }
                 } else if(!finalQuality){
                     polished=repairPreview(polished,s.planes);
                 }
-                polished=s.freeSpace.trim(polished,null).mesh;
                 referenceMesh=polished;
                 referencePoints=java.util.Arrays.copyOf(s.xyz,s.confirmed*3);
                 referenceNormals=java.util.Arrays.copyOf(s.normals,s.confirmed*3);
             }
             baseData=polished;
             baseCoverage=CoverageProjector.project(baseData,s.xyz,s.normals,s.coverage);
-            if(refine&&coverageFloor==null&&previous.baseCoverage!=null&&previous.baseCoverage.length==baseCoverage.length)
+            if(refine&&previous.baseCoverage!=null&&previous.baseCoverage.length==baseCoverage.length)
                 for(int i=0;i<baseCoverage.length;i++)baseCoverage[i]=Math.max(baseCoverage[i],previous.baseCoverage[i]);
             if(coverageFloor!=null&&coverageFloor.length==baseCoverage.length)
                 for(int i=0;i<baseCoverage.length;i++)baseCoverage[i]=Math.max(baseCoverage[i],coverageFloor[i]);
             MeshDetail.Result detail=MeshDetail.apply(baseData,baseCoverage,s);
-            float[] dense=detail.mesh==baseData?baseData:PlaneMap.constrain(MeshPolish.smooth(detail.mesh,2),s.planes);
-            FreeSpaceMap.Trim trimmed=s.freeSpace.trim(dense,detail.coverage);
-            data=trimmed.mesh;coverageArray=trimmed.coverage;
+            data=detail.mesh==baseData?baseData:PlaneMap.constrain(MeshPolish.smooth(detail.mesh,2),s.planes);
+            coverageArray=finalQuality?null:detail.coverage;
             count = data.length / SurfaceMesh.STRIDE;
             area = SurfaceMesh.area(data);
             vertices = ByteBuffer.allocateDirect(Math.max(4, data.length * 4)).order(ByteOrder.nativeOrder()).asFloatBuffer();
@@ -291,7 +282,6 @@ public final class MainActivity extends Activity {
                             MeshData prior = meshData;
                             // красный черновик не должен попасть в итоговый просмотр или экспорт.
                             if(highQuality){meshData=made;ui.post(()->{if(scanId==id&&reviewing)fitReview(made.data,4);});}
-                            else if(prior!=null&&prior.scan==id&&prior.carveRevision!=made.carveRevision)meshData=made;
                             else if (prior!=null && prior.scan==id && prior.planeEpoch!=made.planeEpoch
                                 && SurfaceMesh.usableReplacement(prior.area*.85,made.area)) meshData=made;
                             else if (SurfaceMesh.usableReplacement(prior != null && prior.scan == id ?(highQuality ?
