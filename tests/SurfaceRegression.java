@@ -224,8 +224,45 @@ public final class SurfaceRegression {
         require(stationary.confidence(p,n)<.95f,"stationary repeated frames do not certify geometry");
         require(good.confidence(p,n)>=.95f,"stable independent observations certify geometry");
     }
+    private static void protectedMesh(){
+        float[] old={0,0,0,1,.04f,0,0,1,0,.04f,0,1};
+        float[] replacement=old.clone();
+        for(int i=2;i<replacement.length;i+=4)replacement[i]=.018f;
+        StableMesh.Result result=StableMesh.preserve(replacement,old,new float[]{1,1,1});
+        require(java.util.Arrays.equals(result.mesh,old),"green geometry must survive a conflicting replacement");
+        float[] overlap=java.util.Arrays.copyOf(old,24);
+        System.arraycopy(old,0,overlap,12,12);
+        for(int i=14;i<24;i+=4)overlap[i]=.001f;
+        require(StableMesh.removeOverlap(overlap).length==12,"coincident faces must not z-fight");
+        float[] distant=old.clone();for(int i=2;i<distant.length;i+=4)distant[i]=.035f;
+        require(StableMesh.preserve(distant,old,new float[]{1,1,1}).mesh.length==24,"separate physical relief is not discarded");
+    }
+    private static void internalHole(){
+        // A 3x3 grid with the middle square missing: fill the inner contour,
+        // never the outer boundary of the sheet.
+        float[] mesh=new float[8*24];int at=0;
+        for(int y=0;y<3;y++)for(int x=0;x<3;x++){
+            if(x==1&&y==1)continue;
+            int[][] triangle={{0,0},{1,0},{1,1},{0,0},{1,1},{0,1}};
+            for(int[] d:triangle){mesh[at++]=(x+d[0])*.04f;mesh[at++]=(y+d[1])*.04f;mesh[at++]=0;mesh[at++]=1;}
+        }
+        float[] filled=HoleFill.fillInterior(mesh);
+        require(filled.length==mesh.length+24,"only the internal square must be filled");
+        float[] single={0,0,0,1,.04f,0,0,1,0,.04f,0,1};
+        require(HoleFill.fillInterior(single).length==single.length,"exterior boundary remains open");
+    }
+    private static void textureCompletion(){
+        int[] rgb=new int[PhotoMesh.W*PhotoMesh.H];java.util.Arrays.fill(rgb,0xff445566);
+        PhotoMesh.Frame f=new PhotoMesh.Frame(1,new float[3],new float[]{0,0,0,1},350,350,255.5f,191.5f,rgb);
+        float[] mesh={-.06f,-.06f,-.4f,1,.06f,-.06f,-.4f,1,0,.06f,-.4f,1,
+                      .06f,-.06f,-.4f,1,.8f,-.06f,-.4f,1,0,.06f,-.4f,1,
+                      .8f,-.06f,-.4f,1,.9f,.06f,-.4f,1,.8f,.06f,-.4f,1};
+        PhotoMesh.Baked baked=PhotoMesh.bake(mesh,java.util.Collections.singletonList(f));
+        require(baked.textured==3&&baked.uv[12]>=0,"every triangle must have texture coordinates");
+        require(PhotoMesh.color(baked,8)==0xff445566,"unobserved tile receives surface color, not grey stripes");
+    }
     public static void main(String[] args) {
-        optics();extrinsics();persistentPlane();foreground();coverage();incremental();planarRescan();texture();meshUnify();coverageQuality();
+        optics();extrinsics();persistentPlane();foreground();coverage();incremental();planarRescan();texture();meshUnify();coverageQuality();protectedMesh();internalHole();textureCompletion();
         System.out.println("Surface regression checks passed");
     }
 }

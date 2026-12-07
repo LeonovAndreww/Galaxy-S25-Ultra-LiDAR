@@ -152,20 +152,28 @@ public final class MainActivity extends Activity {
                 int points=s.confirmed>=12?s.confirmed:s.xyz.length/3;
                 float[] xyz=java.util.Arrays.copyOf(s.xyz,points*3),normals=java.util.Arrays.copyOf(s.normals,points*3);
                 polished=MeshPolish.smooth(SurfaceMesh.build(xyz,normals,step),finalQuality?12:8);
-                if(!finalQuality && previous!=null && previous.scan==scan && !previous.finalQuality
+                polished=PlaneMap.constrain(polished,s.planes);
+                if(previous!=null && previous.scan==scan && !previous.finalQuality
                     && previous.referencePoints.length>=36 && previous.count>0) {
-                    SurfaceRefinement.Transfer transfer=SurfaceRefinement.preserveExpansion(polished,previous.data,previous.coverageArray);
-                    if(previous.planeEpoch==planeEpoch) polished=transfer.mesh;
+                    // Expand the stable mesh instead of replacing its green interior.
+                    float[] old=SurfaceRefinement.refine(previous.data,previous.referenceMesh,s);
+                    StableMesh.Result retained=StableMesh.preserve(polished,old,previous.coverageArray);
+                    polished=MeshUnify.repair(StableMesh.removeOverlap(retained.mesh));
+                    SurfaceRefinement.Transfer transfer=SurfaceRefinement.preserveExpansion(polished,old,previous.coverageArray);
                     coverageFloor=transfer.coverage;
                 }
-                polished=PlaneMap.constrain(polished,s.planes);
                 referenceMesh=polished;
                 referencePoints=java.util.Arrays.copyOf(s.xyz,s.confirmed*3);
                 referenceNormals=java.util.Arrays.copyOf(s.normals,s.confirmed*3);
             }
             if(refine) polished=PlaneMap.constrain(polished,s.planes);
-            if(finalQuality) polished=PlaneMap.constrain(MeshPolish.smooth(MeshUnify.repair(polished),6),s.planes);
-            data=assist==null?polished:PlaneMap.constrain(assist.apply(polished),s.planes);
+            if(finalQuality){
+                polished=MeshUnify.repair(StableMesh.removeOverlap(polished));
+                polished=HoleFill.fillInterior(StableMesh.removeOverlap(polished));
+                polished=PlaneMap.constrain(MeshPolish.smooth(polished,10),s.planes);
+            }
+            float[] finished=assist==null?polished:PlaneMap.constrain(assist.apply(polished),s.planes);
+            data=finalQuality?HoleFill.fillInterior(StableMesh.removeOverlap(finished)):finished;
             count = data.length / SurfaceMesh.STRIDE;
             area = SurfaceMesh.area(data);
             vertices = ByteBuffer.allocateDirect(Math.max(4, data.length * 4)).order(ByteOrder.nativeOrder()).asFloatBuffer();
@@ -251,7 +259,7 @@ public final class MainActivity extends Activity {
                     try {
                         if (!images.isEmpty()) {
                             old.photo = PhotoMesh.bake(old.data, images);
-                            photoState = "Текстура: " + old.photo.textured + "/" + old.photo.faces;
+                            photoState="Текстура: "+old.photo.textured+"/"+old.photo.faces+" • по фото: "+old.photo.observed;
                             Log.i(TAG, photoState);
                         }
                         else {
@@ -305,7 +313,7 @@ public final class MainActivity extends Activity {
         setContentView(root);
         gl = new GLSurfaceView(this);
         gl.setEGLContextClientVersion(2);
-        gl.setEGLConfigChooser(8, 8, 8, 0, 16, 0);
+        gl.setEGLConfigChooser(8, 8, 8, 0, 24, 0);
         gl.setPreserveEGLContextOnPause(true);
         gl.setRenderer(new ArRenderer());
         gl.setRenderMode(GLSurfaceView.RENDERMODE_CONTINUOUSLY);
@@ -1441,13 +1449,14 @@ public final class MainActivity extends Activity {
             float ex = c[0] + r * (float)(Math.sin(y) * Math.cos(p)), ey = c[1] + r * (float) Math.sin(p), ez = c[2] + r
                 * (float)(Math.cos(y) * Math.cos(p));
             android.opengl.Matrix.setLookAtM(view, 0, ex, ey, ez, c[0], c[1], c[2], 0, 1, 0);
-            android.opengl.Matrix.perspectiveM(projection, 0, 44, w / (float) Math.max(1, h), .004f, Math.max(20, r * 5));
+            float near=Math.max(.006f,r-orbitSpan*2.0f),far=Math.max(near+.10f,r+orbitSpan*2.5f);
+            android.opengl.Matrix.perspectiveM(projection,0,44,w/(float)Math.max(1,h),near,far);
             android.opengl.Matrix.multiplyMM(mvp, 0, projection, 0, view, 0);
             drawMesh(mesh, 1);
         }
         private void drawMesh(MeshData mesh, float alpha) {
             GLES20.glEnable(GLES20.GL_DEPTH_TEST);
-            GLES20.glDepthFunc(GLES20.GL_LEQUAL);
+            GLES20.glDepthFunc(GLES20.GL_LESS);
             GLES20.glDepthMask(true);
             GLES20.glUseProgram(meshProgram);
             GLES20.glUniformMatrix4fv(mmvp, 1, false, mvp, 0);

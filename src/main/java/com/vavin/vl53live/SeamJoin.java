@@ -62,16 +62,27 @@ final class SeamJoin {
             boundary.add(e);
         }
         ArrayList<Float> extra = new ArrayList<> ();
+        boolean[] paired=new boolean[boundary.size()];
         for (int i = 0; i < boundary.size(); i++) {
+            if(paired[i])continue;
             if (Thread.currentThread().isInterrupted()) return mesh;
             E a = boundary.get(i);
             float[] mid = mix(a.a, a.b, .5f);
             int x = cell(mid[0]), y = cell(mid[1]), z = cell(mid[2]);
+            int best=-1;float bestGap=Float.POSITIVE_INFINITY;
+            ArrayList<Float> bestStrip=null;
             for (int dx = - 1; dx <= 1; dx++) for (int dy = - 1; dy <= 1; dy++) for (int dz = - 1; dz <= 1; dz++) {
                 List<Integer> near = grid.get(key(x + dx, y + dy, z + dz));
                 if (near == null) continue;
-                for (int j: near) if (j > i) bridge(a, boundary.get(j), extra);
+                for(int j:near)if(j>i&&!paired[j]){
+                    E b=boundary.get(j);
+                    float gap=ScanMap.distance(mid,mix(b.a,b.b,.5f));
+                    if(gap>=bestGap)continue;
+                    ArrayList<Float> strip=new ArrayList<>();bridge(a,b,strip);
+                    if(!strip.isEmpty()){best=j;bestGap=gap;bestStrip=strip;}
+                }
             }
+            if(best>=0){paired[i]=paired[best]=true;extra.addAll(bestStrip);}
         }
         float[] out = Arrays.copyOf(mesh, mesh.length + extra.size());
         for (int i = 0; i < extra.size(); i++) out[mesh.length + i] = extra.get(i);
@@ -92,7 +103,7 @@ final class SeamJoin {
         float aa = ScanMap.dot(ScanMap.sub(a.a, line), d), ab = ScanMap.dot(ScanMap.sub(a.b, line), d),
             ba = ScanMap.dot(ScanMap.sub(b.a, line), d), bb = ScanMap.dot(ScanMap.sub(b.b, line), d);
         float lo = Math.max(Math.min(aa, ab), Math.min(ba, bb)), hi = Math.min(Math.max(aa, ab), Math.max(ba, bb));
-        if (hi - lo < .005f) return;
+        if(hi-lo<.005f || hi-lo<.85f*Math.max(Math.abs(la),Math.abs(lb)))return;
         float[] l = ScanMap.sum(line, scale(d, lo)), r = ScanMap.sum(line, scale(d, hi)), a0 = mix(a.a, a.b,(lo - aa) / la),
             a1 = mix(a.a, a.b,(hi - aa) / la), b0 = mix(b.a, b.b,(lo - ba) / lb), b1 = mix(b.a, b.b,(hi - ba) / lb);
         if (Math.max(Math.max(ScanMap.distance(l, a0), ScanMap.distance(r, a1)), Math.max(ScanMap.distance(l, b0),

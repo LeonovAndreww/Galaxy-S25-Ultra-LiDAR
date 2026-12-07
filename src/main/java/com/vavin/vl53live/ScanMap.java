@@ -16,7 +16,8 @@ final class ScanMap {
         float weight;
         int hits, last;
         final long firstNs;
-        boolean confirmed, tentative;
+        boolean confirmed, tentative, guardedNovel, novelDiverse;
+        float[] novelCamera;
         float[] confirmedOrigin;
         PlaneMap.Plane plane;
         long planeKey;
@@ -62,8 +63,9 @@ final class ScanMap {
             if (last != frame) {
                 hits++;
                 last = frame;
-                if ((hits >= (tentative ? 5 : CONFIRM) && ns - firstNs >= CONFIRM_NS) || (!tentative && fastReliable && hits >= 3 && ns
-                    - firstNs >= 125_000_000L)) {
+                if (guardedNovel ? hits>=6 && ns-firstNs>=600_000_000L && novelDiverse :
+                    ((hits >= (tentative ? 5 : CONFIRM) && ns - firstNs >= CONFIRM_NS) || (!tentative && fastReliable && hits >= 3 && ns
+                    - firstNs >= 125_000_000L))) {
                     if(!confirmed) confirmedOrigin=p.clone();
                     confirmed = true;
                 }
@@ -313,6 +315,61 @@ final class ScanMap {
         float residual=dot(sub(p,anchor.p),anchor.n)-sum/weights;
         return Math.abs(residual)<=plane ? anchor : null;
     }
+    // The green surface is a geometric prior, not merely a display color.
+    // Association here deliberately ignores the noisy new normal.
+    private Point stableAnchor(float[] p,float[] camera) {
+        if(confirmedCount<6)return null;
+        Point best=null;float score=Float.POSITIVE_INFINITY;
+        int x=cell(p[0]),y=cell(p[1]),z=cell(p[2]);
+        for(int dx=-3;dx<=3;dx++)for(int dy=-3;dy<=3;dy++)for(int dz=-3;dz<=3;dz++){
+            ArrayList<Point> list=grid.get(packed(x+dx,y+dy,z+dz));
+            if(list==null)continue;
+            for(Point a:list){
+                if(!a.confirmed||a.coverageFloor<.95f)continue;
+                float[] ap=a.position(),n=a.normal(),d=sub(p,ap),view=sub(camera,ap);
+                if(dot(n,view)<.30f*norm(view))continue;
+                float h=dot(d,n),l=Math.max(0,dot(d,d)-h*h);
+                if(Math.abs(h)>.060f||l>.026f*.026f)continue;
+                float s=l+.40f*h*h;if(s<score){score=s;best=a;}
+            }
+        }
+        return best;
+    }
+    private boolean stableSupport(Point anchor,float[] p) {
+        float[] ap=anchor.position(),n=anchor.normal();
+        int x=cell(ap[0]),y=cell(ap[1]),z=cell(ap[2]),count=0;
+        float[] d=sub(p,ap);float height=dot(d,n);
+        float[] tangent=sub(d,SeamJoin.scale(n,height));float length=norm(tangent),forward=0;
+        for(int dx=-2;dx<=2;dx++)for(int dy=-2;dy<=2;dy++)for(int dz=-2;dz<=2;dz++){
+            ArrayList<Point> list=grid.get(packed(x+dx,y+dy,z+dz));if(list==null)continue;
+            for(Point a:list){
+                if(!a.confirmed||a.coverageFloor<.95f||dot(n,a.normal())<.78f)continue;
+                float[] v=sub(a.position(),ap);
+                if(dot(v,v)>.040f*.040f||Math.abs(dot(v,n))>.012f)continue;
+                count++;
+                if(length>.001f)forward=Math.max(forward,dot(v,tangent)/length);
+            }
+        }
+        return count>=3&&(length<=.012f||forward>=length-.012f);
+    }
+    // A real object newly seen in front of a green surface needs coherent
+    // adjacent zones and subsequently independent temporal confirmation.
+    private static boolean foregroundCluster(int i,float[][] world,float[][] normals,boolean[] tentative,Point anchor){
+        if(tentative[i])return false;
+        float[] origin=anchor.position(),n=anchor.normal();
+        float h=dot(sub(world[i],origin),n);
+        if(h<.028f)return false;
+        int x=i%8,y=i/8,support=0;
+        for(int dy=-1;dy<=1;dy++)for(int dx=-1;dx<=1;dx++){
+            if(x+dx<0||x+dx>7||y+dy<0||y+dy>7)continue;
+            int k=(y+dy)*8+x+dx;
+            if(world[k]==null||normals[k]==null||tentative[k])continue;
+            if(dot(normals[k],normals[i])<.80f)continue;
+            float q=dot(sub(world[k],origin),n);
+            if(q>=.025f&&Math.abs(q-h)<.012f)support++;
+        }
+        return support>=4;
+    }
     private boolean occupied(float[] p, float radius) {
         int x = cell(p[0]), y = cell(p[1]), z = cell(p[2]);
         float r2 = radius * radius;
@@ -551,13 +608,59 @@ final class ScanMap {
         lastConflictNs = 0;
         lastAlignment=alignmentLength;
         if(alignmentLength>0) camera=sum(camera,localAlignment);
+        // Protect established surfaces before plane detection, so a noisy
+        // repeated observation cannot create a competing fitted plane.
+        Point[] reuse=new Point[64];boolean[] novel=new boolean[64],planeTentative=quality.tentative.clone();
+        float[][] measured=world.clone();
+        for(int i=0;i<64;i++){
+            if(measured[i]==null)continue;
+            Point anchor=stableAnchor(measured[i],camera);
+            if(anchor==null)continue;
+            float h=dot(sub(measured[i],anchor.position()),anchor.normal());
+            float agreement=dot(normals[i],anchor.normal());
+            if(Math.abs(h)<=.012f && (agreement>=.65f||Math.abs(h)<=.007f)){
+                reuse[i]=anchor;
+                if(agreement<.82f||quality.tentative[i])planeTentative[i]=true;
+                continue;
+            }
+            if(!stableSupport(anchor,measured[i]))continue;
+            if(foregroundCluster(i,measured,normals,quality.tentative,anchor)){
+                novel[i]=true;planeTentative[i]=true;
+            }else{
+                world[i]=null;rejected++;
+            }
+        }
         int epoch=planes.epoch();
-        PlaneMap.Plane[] assigned=planes.observe(world,normals,quality.tentative,serial);
+        PlaneMap.Plane[] assigned=planes.observe(world,normals,planeTentative,serial);
         if(planes.epoch()!=epoch) adoptPlanes();
         int accepted = 0;
         for (int i = 0; i < 64; i++) {
             if (world[i] == null) continue;
             float[] p = world[i], n = normals[i];
+            Point protectedPoint=reuse[i];
+            if(protectedPoint!=null){
+                // Plane adoption can replace the selected surfel within this frame.
+                if(protectedPoint.plane!=null)protectedPoint=protectedPoint.plane.sample(p);
+                else {
+                    ArrayList<Point> bucketPoints=grid.get(bucket(protectedPoint.p));
+                    if(bucketPoints==null||!bucketPoints.contains(protectedPoint))protectedPoint=stableAnchor(p,camera);
+                }
+                if(protectedPoint!=null&&protectedPoint.confirmed){
+                    if(protectedPoint.last!=serial){
+                        float residual=Math.abs(dot(sub(p,protectedPoint.position()),protectedPoint.normal()));
+                        long bucketBefore=bucket(protectedPoint.p);
+                        float agreement=dot(n,protectedPoint.normal());
+                        if(agreement>=.82f&&!quality.tentative[i]){
+                            protectedPoint.merge(p,n,serial,f.timeNs,.65f,false);
+                            move(protectedPoint,bucketBefore);
+                            coverage.record(protectedPoint.position(),protectedPoint.normal(),camera,f.timeNs,travel,residual);
+                            protectedPoint.coverageFloor=Math.max(protectedPoint.coverageFloor,coverage.confidence(protectedPoint.position(),protectedPoint.normal()));
+                        }
+                        merged++;accepted++;
+                    }
+                    continue;
+                }
+            }
             PlaneMap.Plane plane=assigned[i];
             if(plane!=null) {
                 long key=plane.sampleKey(p);
@@ -584,12 +687,12 @@ final class ScanMap {
             float planeTol = clamp(.016f + Math.max(0,f.mm[i]*.001f-.2f)*.020f,.016f,.026f);
             // Merge with an established surface first. Keep the perpendicular gate tighter
             // than the lateral sampling radius so a second depth layer is not averaged in.
-            Point old=find(p,n,tangentRadius,planeTol,true,false,true);
-            if(old==null) {old=establishedSurface(p,n,planeTol);if(old!=null&&old.plane!=null) old=null;}
+            Point old=novel[i]?find(p,n,tangentRadius,.010f,true,false,true):find(p,n,tangentRadius,planeTol,true,false,true);
+            if(old==null&&!novel[i]) {old=establishedSurface(p,n,planeTol);if(old!=null&&old.plane!=null) old=null;}
             if(old==null) {
                 // Check occlusion before promoting a provisional rear layer.
                 if(behindCoveredSurface(p,n,camera,planeTol)) {rejected++;continue;}
-                old=find(p,n,tangentRadius,Math.min(planeTol,.018f),false,true,true);
+                old=find(p,n,tangentRadius,novel[i]?.010f:Math.min(planeTol,.018f),false,true,true);
             }
             // каждая зона tof участвует в физическом кадре только один раз;
             // расширенный поиск не должен склеивать соседние зоны в один surfel.
@@ -599,11 +702,15 @@ final class ScanMap {
                 long previousBucket = bucket(old.p);
                 float w = clamp(.3f / (f.mm[i] * .001f), .4f, 1.5f);
                 boolean alreadyConfirmed = old.confirmed;
-                if(!quality.tentative[i]) old.tentative=false;
+                if(!quality.tentative[i]&&!old.guardedNovel) old.tentative=false;
+                if(old.guardedNovel&&old.novelCamera!=null&&distance(camera,old.novelCamera)>=.025f)old.novelDiverse=true;
                 old.merge(p,n,serial,f.timeNs,w,fastReliable && !quality.tentative[i]);
                 if (!alreadyConfirmed && old.confirmed) confirmedCount++;
                 move(old, previousBucket);
-                if(old.confirmed&&!quality.tentative[i]) coverage.record(old.p,old.n,camera,f.timeNs,travel,residual);
+                if(old.confirmed&&!quality.tentative[i]) {
+                    coverage.record(old.p,old.n,camera,f.timeNs,travel,residual);
+                    old.coverageFloor=Math.max(old.coverageFloor,coverage.confidence(old.p,old.n));
+                }
                 merged++;
                 accepted++;
             }
@@ -616,7 +723,8 @@ final class ScanMap {
             }
             else if (total <LIMIT) {
                 Point candidate=new Point(p,n,serial,f.timeNs);
-                candidate.tentative=quality.tentative[i];
+                candidate.tentative=quality.tentative[i]||novel[i];
+                candidate.guardedNovel=novel[i];if(novel[i])candidate.novelCamera=camera.clone();
                 insert(candidate);
                 accepted++;
             }

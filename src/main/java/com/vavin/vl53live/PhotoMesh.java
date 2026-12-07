@@ -80,12 +80,10 @@ final class PhotoMesh {
     static final class Baked {
         final float[] uv;
         final int[] pixels;
-        final int textured, faces;
-        Baked(float[] uv, int[] pixels, int textured, int faces) {
-            this.uv = uv;
-            this.pixels = pixels;
-            this.textured = textured;
-            this.faces = faces;
+        final int textured,faces,observed;
+        Baked(float[] uv,int[] pixels,int textured,int faces){this(uv,pixels,textured,faces,textured);}
+        Baked(float[] uv,int[] pixels,int textured,int faces,int observed){
+            this.uv=uv;this.pixels=pixels;this.textured=textured;this.faces=faces;this.observed=observed;
         }
     }
     private static final int ZW=256,ZH=192,TOP=4;
@@ -270,6 +268,87 @@ final class PhotoMesh {
         }
         return total==0?0:0xff000000|(Math.round(red/total)<<16)|(Math.round(green/total)<<8)|Math.round(blue/total);
     }
+    private static int rgb(float r,float g,float b){
+        return 0xff000000|(Math.round(ScanMap.clamp(r,0,255))<<16)|(Math.round(ScanMap.clamp(g,0,255))<<8)|Math.round(ScanMap.clamp(b,0,255));
+    }
+    private static int interpolated(int a,int b,int c,float wa,float wb,float wc){
+        return rgb(wa*((a>>16)&255)+wb*((b>>16)&255)+wc*((c>>16)&255),
+            wa*((a>>8)&255)+wb*((b>>8)&255)+wc*((c>>8)&255),
+            wa*(a&255)+wb*(b&255)+wc*(c&255));
+    }
+    private static int[] vertexColors(MeshPolish.Topology topology,Blend[] shared,List<Frame> f,float[][] z,float[] gain){
+        topology.normals();int n=topology.vertices.size();int[] colors=new int[n];
+        boolean[] fixed=new boolean[n];int[] ids=new int[9];float[] weights=new float[9],proj=new float[3];
+        ArrayDeque<Integer> queue=new ArrayDeque<>();double red=0,green=0,blue=0;int samples=0;
+        for(int i=0;i<n;i++){
+            if((i&255)==0&&Thread.currentThread().isInterrupted())return colors;
+            MeshPolish.Vertex vertex=topology.vertices.get(i);
+            int color=blendSample(shared[i],shared[i],shared[i],1,0,0,f,z,gain,vertex.p,proj,ids,weights);
+            if(color==0){
+                float best=0;
+                for(int j=0;j<f.size();j++){
+                    Frame fr=f.get(j);if(!visible(fr,z[j],vertex.p,proj))continue;
+                    float[] view=ScanMap.sub(fr.t,vertex.p);float distance=ScanMap.norm(view);
+                    float cos=Math.abs(ScanMap.dot(vertex.n,view))/Math.max(.001f,distance);
+                    float q=cos*cos/Math.max(.08f,distance);
+                    if(q>best){best=q;color=adjust(sample(fr,proj[0],proj[1]),gain[j]);}
+                }
+            }
+            if(color!=0){
+                colors[i]=color;fixed[i]=true;queue.add(i);samples++;
+                red+=(color>>16)&255;green+=(color>>8)&255;blue+=color&255;
+            }
+        }
+        // Multi-source diffusion never invents new photographic detail. It only
+        // extends the nearest available surface colors into unobserved areas.
+        while(!queue.isEmpty()){
+            int i=queue.removeFirst();
+            for(int j:topology.vertices.get(i).adjacent)if(colors[j]==0){colors[j]=colors[i];queue.add(j);}
+        }
+        int fallback=samples>0?rgb((float)(red/samples),(float)(green/samples),(float)(blue/samples)):0xff909090;
+        for(int i=0;i<n;i++)if(colors[i]==0)colors[i]=fallback;
+        for(int pass=0;pass<6;pass++){
+            int[] next=colors.clone();
+            for(int i=0;i<n;i++)if(!fixed[i]){
+                MeshPolish.Vertex v=topology.vertices.get(i);
+                float r=0,g=0,b=0,w=0;
+                for(int j:v.adjacent){
+                    MeshPolish.Vertex q=topology.vertices.get(j);
+                    float weight=1/Math.max(.005f,ScanMap.distance(v.p,q.p));
+                    int color=colors[j];r+=weight*((color>>16)&255);g+=weight*((color>>8)&255);b+=weight*(color&255);w+=weight;
+                }
+                if(w>0)next[i]=rgb(r/w,g/w,b/w);
+            }
+            colors=next;
+        }
+        return colors;
+    }
+    // Fill an entire triangle tile and its filtering gutter. The nearest
+    // photograph sample fades into the shared mesh color over missing texels.
+    private static void completeTile(int[] pixels,int tx,int ty,int tile,boolean[] valid,int[] queue,int[] distance,int[] seed,int ca,int cb,int cc){
+        int size=tile*tile,tail=0,head=0;float span=tile-3;
+        Arrays.fill(distance,0,size,-1);
+        for(int k=0;k<size;k++)if(valid[k]){queue[tail++]=k;distance[k]=0;seed[k]=k;}
+        while(head<tail){
+            int k=queue[head++],x=k%tile,y=k/tile;
+            for(int d=0;d<4;d++){
+                int j=d==0?(x>0?k-1:-1):d==1?(x+1<tile?k+1:-1):d==2?(y>0?k-tile:-1):(y+1<tile?k+tile:-1);
+                if(j<0||distance[j]>=0)continue;
+                distance[j]=distance[k]+1;seed[j]=seed[k];queue[tail++]=j;
+            }
+        }
+        for(int k=0;k<size;k++)if(!valid[k]){
+            int x=k%tile,y=k/tile;
+            float u=ScanMap.clamp((x-1)/span,0,1),v=ScanMap.clamp((y-1)/span,0,1);
+            if(u+v>1){float t=u+v;u/=t;v/=t;}
+            int fill=interpolated(ca,cb,cc,1-u-v,u,v);
+            if(distance[k]>=0){
+                int s=seed[k],source=pixels[(ty+s/tile)*AW+tx+s%tile];
+                fill=mixColor(source,fill,smoothstep(distance[k]/Math.max(3f,tile*.20f)));
+            }
+            pixels[(ty+y)*AW+tx+x]=fill;
+        }
+    }
     static Baked bake(float[] m,List<Frame> f) {
         int nf=m.length/12;
         float[] uv=new float[nf*6];Arrays.fill(uv,-1);
@@ -288,7 +367,7 @@ final class PhotoMesh {
         float[] gain=exposure(m,f,z);
         int tile=Math.min(64,AW/(int)Math.ceil(Math.sqrt(nf)));
         if(tile<5)return new Baked(uv,pixels,0,nf);
-        int cols=AW/tile,textured=0;
+        int cols=AW/tile,textured=0,observed=0;
         if((long)cols*(AH/tile)<nf)return new Baked(uv,pixels,0,nf);
         MeshPolish.Topology topology=new MeshPolish.Topology(m);
         int[] labels=new int[nf];Arrays.fill(labels,-1);
@@ -332,17 +411,21 @@ final class PhotoMesh {
         for(int face=0;face<nf;face++)if(labels[face]>=0)
             for(int j=0;j<3;j++)shared[topology.index[face*3+j]].add(labels[face],scores[face][labels[face]]);
         for(Blend v:shared)v.normalize();
+        int[] surfaceColors=vertexColors(topology,shared,f,z,gain);
+        if(Thread.currentThread().isInterrupted())return new Baked(uv,pixels,0,nf,0);
         int[] ids=new int[TOP],blendIds=new int[9];
+        int[] queue=new int[tile*tile],distanceMap=new int[tile*tile],seed=new int[tile*tile];
         boolean[] validTile=new boolean[tile*tile];
         float[] ranked=new float[TOP],blendWeights=new float[9];
         for(int face=0;face<nf;face++){
             if((face&127)==0&&Thread.currentThread().isInterrupted())break;
-            int primary=labels[face];if(primary<0)continue;
+            int primary=labels[face];
             int at=face*12;
             System.arraycopy(m,at,a,0,3);System.arraycopy(m,at+4,b,0,3);System.arraycopy(m,at+8,c,0,3);
             Arrays.fill(ids,-1);Arrays.fill(ranked,0);
             for(int k=0;k<views;k++)if(k!=primary)offer(ids,ranked,k,scores[face][k]);
-            Blend va=shared[topology.index[face*3]],vb=shared[topology.index[face*3+1]],vc=shared[topology.index[face*3+2]];
+            int ia=topology.index[face*3],ib=topology.index[face*3+1],ic=topology.index[face*3+2];
+            Blend va=shared[ia],vb=shared[ib],vc=shared[ic];
             float area2=ScanMap.norm(ScanMap.cross(ScanMap.sub(b,a),ScanMap.sub(c,a)));
             float ha=area2/Math.max(.00001f,ScanMap.distance(b,c)),hb=area2/Math.max(.00001f,ScanMap.distance(a,c)),hc=area2/Math.max(.00001f,ScanMap.distance(a,b));
             float band=Math.min(.012f,.28f*Math.min(ha,Math.min(hb,hc)));
@@ -370,27 +453,15 @@ final class PhotoMesh {
                 }
                 if(color!=0){pixels[(ty+y)*AW+tx+x]=color;validTile[y*tile+x]=true;valid++;if(inside)insideValid++;}
             }
-            if(valid==0||insideValid<Math.max(1,(int)(interior*.60f)))continue;
-            // Fill small invalid texels from the same tile, not a grey background.
-            // Validity is tracked separately: a real grey texel is never replaced.
-            for(int pass=0;pass<3;pass++){
-                boolean[] next=validTile.clone();
-                for(int y=0;y<tile;y++)for(int x=0;x<tile;x++){
-                    int k=y*tile+x;if(validTile[k])continue;
-                    int[] ns={x>0?k-1:-1,x<tile-1?k+1:-1,y>0?k-tile:-1,y<tile-1?k+tile:-1};
-                    for(int j:ns)if(j>=0&&validTile[j]){
-                        pixels[(ty+y)*AW+tx+x]=pixels[(ty+j/tile)*AW+tx+j%tile];next[k]=true;break;
-                    }
-                }
-                validTile=next;
-            }
+            if(insideValid>0)observed++;
+            completeTile(pixels,tx,ty,tile,validTile,queue,distanceMap,seed,surfaceColors[ia],surfaceColors[ib],surfaceColors[ic]);
             int base=face*6;
             uv[base]=(tx+1.5f)/AW;uv[base+1]=(ty+1.5f)/AH;
             uv[base+2]=(tx+1.5f+span)/AW;uv[base+3]=uv[base+1];
             uv[base+4]=uv[base];uv[base+5]=(ty+1.5f+span)/AH;
             textured++;
         }
-        return new Baked(uv,pixels,textured,nf);
+        return new Baked(uv,pixels,textured,nf,observed);
     }
     private static String edgeKey(float[] a,float[] b) {
         String x=SeamJoin.id(a),y=SeamJoin.id(b);

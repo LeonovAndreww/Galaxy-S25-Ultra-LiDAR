@@ -3,12 +3,13 @@ package com.vavin.vl53live;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.HashMap;
 
 /** локально восстанавливаем плоскости по соседям, а не пытаемся полировать выбросы вместе с рельефом. */
 final class PlanarMeshRefine {
     private static final float MAX_NEIGHBOR_DISTANCE = .065f;
     private static final float INLIER_DISTANCE = .006f;
-    private static final float MAX_SPIKE_HEIGHT = .035f;
+    private static final float MAX_SPIKE_HEIGHT = .055f;
     private static final int MAX_NEIGHBORS = 72;
     private static final int RANSAC_TRIALS = 24;
 
@@ -18,14 +19,20 @@ final class PlanarMeshRefine {
         final int count = topology.vertices.size();
         if (count < 12) return;
 
-        // Один проход только для изолированных небольших выбросов.
-        topology.normals();
-        for (int pass = 0; pass < 1; pass++) {
+        // Search spatially as well as topologically: detached noisy fragments
+        // otherwise never see the stable surrounding surface.
+        for(int pass=0;pass<2;pass++){
+            topology.normals();
+            HashMap<Long,ArrayList<Integer>> spatial=new HashMap<>();
+            for(int i=0;i<count;i++){
+                float[] p=topology.vertices.get(i).p;
+                spatial.computeIfAbsent(spatialKey(p),k->new ArrayList<>()).add(i);
+            }
             if (Thread.currentThread().isInterrupted()) return;
             float[][] candidates = new float[count][];
             for (int i = 0; i < count; i++) {
                 if ((i & 255) == 0 && Thread.currentThread().isInterrupted()) return;
-                ArrayList<Integer> neighbors = neighborhood(topology, i);
+                ArrayList<Integer> neighbors = neighborhood(topology,i,spatial);
                 if (neighbors.size() < 9) continue;
                 Plane plane = consensus(topology, neighbors);
                 if (plane == null) continue;
@@ -37,41 +44,42 @@ final class PlanarMeshRefine {
 
                 // Даже два соседних измерения с согласованным рельефом защищают выступ.
                 MeshPolish.Vertex vertex = topology.vertices.get(i);
-                if (Math.abs(ScanMap.dot(vertex.n, plane.normal)) < .60f) continue;
+                if(Math.abs(ScanMap.dot(vertex.n,plane.normal))<.60f && plane.inliers<neighbors.size()*.88f)continue;
                 int sameSide = 0, directSupport = 0;
                 for (int j : vertex.adjacent) {
                     MeshPolish.Vertex neighbor = topology.vertices.get(j);
                     float h = plane.distance(neighbor.p);
-                    if (Math.abs(ScanMap.dot(vertex.n, neighbor.n)) < .78f) sameSide++;
-                    if (h * signed > 0 && Math.abs(h) >= error * .40f) sameSide++;
+                    if(h*signed>0&&Math.abs(h)>=error*.40f&&Math.abs(ScanMap.dot(vertex.n,neighbor.n))>=.70f)sameSide++;
                     if (Math.abs(h) <= INLIER_DISTANCE) directSupport++;
                 }
-                if (sameSide >= 3 || directSupport < 3) continue;
-                float move = ScanMap.clamp(signed * .80f, -.020f, .020f);
+                if(sameSide>=Math.max(3,vertex.adjacent.size()/2) || (directSupport<2&&plane.inliers<neighbors.size()*.90f))continue;
+                float move=ScanMap.clamp(signed*.88f,-.028f,.028f);
                 candidates[i] = ScanMap.sub(center, SeamJoin.scale(plane.normal, move));
             }
             // синхронное обновление: иначе результат зависит от порядка обхода хеш-таблицы.
             // отвергаем перемещения, способные вывернуть треугольники наизнанку.
-            int accepted = 0;
-            for (int i = 0; i < count; i++) {
-                if (candidates[i] == null) continue;
-                if (safe(topology, i, candidates[i])) {
-                    topology.vertices.get(i).p = candidates[i];
-                    accepted++;
-                }
-            }
+            for(int i=0;i<count;i++)if(candidates[i]==null)candidates[i]=topology.vertices.get(i).p;
+            MeshPolish.protect(topology,candidates);
+            int accepted=0;
+            for(int i=0;i<count;i++)if(candidates[i]!=topology.vertices.get(i).p){topology.vertices.get(i).p=candidates[i];accepted++;}
             if (accepted == 0) break;
         }
     }
 
-    private static ArrayList<Integer> neighborhood(MeshPolish.Topology topology, int vertex) {
+    private static int cell(float x){return (int)Math.floor(x/MAX_NEIGHBOR_DISTANCE);}
+    private static long spatialKey(float[] p){return SeamJoin.key(cell(p[0]),cell(p[1]),cell(p[2]));}
+    private static ArrayList<Integer> neighborhood(MeshPolish.Topology topology,int vertex,HashMap<Long,ArrayList<Integer>> spatial){
         MeshPolish.Vertex center = topology.vertices.get(vertex);
         HashSet<Integer> indices = new HashSet<>();
         indices.add(vertex);
         indices.addAll(center.adjacent);
         // второй топологический круг даёт устойчивую опору даже при одиночном высоком выбросе.
         ArrayList<Integer> first = new ArrayList<>(center.adjacent);
-        for (int i : first) indices.addAll(topology.vertices.get(i).adjacent);
+        for(int i:first)indices.addAll(topology.vertices.get(i).adjacent);
+        int x=cell(center.p[0]),y=cell(center.p[1]),z=cell(center.p[2]);
+        for(int a=-1;a<=1;a++)for(int b=-1;b<=1;b++)for(int c=-1;c<=1;c++){
+            ArrayList<Integer> list=spatial.get(SeamJoin.key(x+a,y+b,z+c));if(list!=null)indices.addAll(list);
+        }
         ArrayList<Integer> near = new ArrayList<>();
         float max2 = MAX_NEIGHBOR_DISTANCE * MAX_NEIGHBOR_DISTANCE;
         for (int i : indices) {
