@@ -104,6 +104,7 @@ final class ScanMap {
         final int frames, pending, merged, rejected, registered, confirmed;
         final int planeEpoch;
         int edgeRevision;
+        SurfaceAtlas.View[] surfaceAtlas;
         final PlaneMap.View[] planes;
         final float travel, correction;
         final Sample latest;
@@ -133,6 +134,8 @@ final class ScanMap {
     private final HashMap<Long, ArrayList<Point>> grid = new HashMap<> ();
     private final CoverageMap coverage = new CoverageMap();
     private final PlaneMap planes=new PlaneMap();
+    private SurfaceAtlas surfaceAtlas;
+    synchronized void setSurfaceAtlas(boolean enabled){surfaceAtlas=enabled?new SurfaceAtlas():null;}
     private SensorExtrinsics extrinsics=SensorExtrinsics.IDENTITY;
     synchronized void setExtrinsics(SensorExtrinsics value) {extrinsics=value;}
     private final ArrayList<Sample> poses = new ArrayList<> ();
@@ -147,6 +150,7 @@ final class ScanMap {
         grid.clear();
         coverage.clear();
         planes.clear();
+        if(surfaceAtlas!=null)surfaceAtlas.clear();
         poses.clear();
         latest = lastPath = lastKey = null;
         lastDepth = null;lastEdgeNs=0;edgeRevision=0;
@@ -565,6 +569,13 @@ final class ScanMap {
             long dt = f.timeNs - lastKey.ns;
             if (dt < 15_000_000L || (f.sameValues(lastDepth) && distance(t,lastKey.t)<.006f && PoseGate.angle(q,lastKey.q)<1.5f)) return 0;
         }
+        if(surfaceAtlas!=null){
+            lastKey=new Sample(f.timeNs,t,q);lastDepth=f;
+            int accepted=surfaceAtlas.add(f,t,q,near,far,fov,extrinsics);
+            if(accepted>0)frames++;
+            rejected+=64-accepted;merged+=accepted;
+            return accepted;
+        }
         DepthQuality.Result quality = DepthQuality.inspect(f, near, far, fov);
         float[][] world = new float[64][], normals = new float[64][];
         int valid = quality.valid;
@@ -755,12 +766,14 @@ final class ScanMap {
         return bias.clone();
     }
     synchronized int size() {
-        return confirmedCount;
+        return surfaceAtlas!=null?surfaceAtlas.confirmed():confirmedCount;
     }
     synchronized Status status() {
+        if(surfaceAtlas!=null)return new Status(surfaceAtlas.confirmed(),frames,surfaceAtlas.cells()-surfaceAtlas.confirmed(),merged,rejected,registered,travel,correction,latest);
         return new Status(confirmedCount, frames, total - confirmedCount, merged, rejected, registered, travel, correction, latest);
     }
     synchronized CoverageMap.Summary coverageSummary() {
+        if(surfaceAtlas!=null)return new CoverageMap.Summary(surfaceAtlas.cells(),surfaceAtlas.green());
         return coverage.summary();
     }
     synchronized Snapshot snapshot() {
@@ -768,6 +781,13 @@ final class ScanMap {
     }
     /** в предпросмотре есть черновые красные участки, в экспорте только подтверждённая геометрия. */
     synchronized Snapshot snapshot(boolean provisional) {
+        if(surfaceAtlas!=null){
+            float[] path=new float[poses.size()*3];int i=0;
+            for(Sample sample:poses)for(float v:sample.t)path[i++]=v;
+            Snapshot s=new Snapshot(new float[0],new float[0],path,new float[0],frames,travel,latest,
+                surfaceAtlas.cells()-surfaceAtlas.confirmed(),merged,rejected,registered,correction,bias,surfaceAtlas.confirmed());
+            s.surfaceAtlas=surfaceAtlas.snapshot(provisional);return s;
+        }
         int n = provisional ? total: confirmedCount;
         float[] xyz = new float[n * 3], normal = new float[n * 3], grade = new float[n];
         float[] path = new float[poses.size() * 3];

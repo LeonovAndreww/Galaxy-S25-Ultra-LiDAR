@@ -33,7 +33,8 @@ public final class MainActivity extends Activity {
     private static final String TAG = "VL53TableScan";
     static final String EXTRA_NEURAL_ASSIST = "neural_assist";
     static final String EXTRA_LEGACY_TOF="legacy_tof";
-    private boolean neuralAssist;
+    static final String EXTRA_SURFACE_ATLAS="surface_atlas";
+    private boolean neuralAssist,surfaceAtlasMode;
     private TextView neuralLabel;
     private volatile String neuralState = "Нейросеть: после завершения скана";
     private final CaptureResult.Key< int[]> infoKey = new CaptureResult.Key<> ("samsung.android.control.dofMultiInfo", int[].class);
@@ -150,6 +151,27 @@ public final class MainActivity extends Activity {
             this.finalQuality = finalQuality;
             this.rapid = fastScan;
             correction = s.bias;
+            if(s.surfaceAtlas!=null){
+                if(finalQuality)progress.accept(8,"Построение сетки поверхностей");
+                SurfaceAtlas.Mesh built=SurfaceAtlas.mesh(s.surfaceAtlas,finalQuality);
+                if(finalQuality){
+                    if(built.data.length==0)throw new IllegalStateException("Нет подтверждённых участков");
+                    progress.accept(30,"Соединение границ");
+                    // Local stitching, no global volumetric thickening or
+                    // largest-component selection: separate objects survive.
+                    float[] joined=MeshUnify.repairSurface(built.data);
+                    progress.accept(56,"Лёгкое сглаживание");
+                    data=SurfaceAtlas.polish(joined);
+                }else data=built.data;
+                baseData=data;referenceMesh=data;referencePoints=s.xyz;referenceNormals=s.normals;
+                baseCoverage=finalQuality?new float[data.length/4]:built.coverage;
+                coverageArray=finalQuality?null:baseCoverage;
+                count=data.length/SurfaceMesh.STRIDE;area=SurfaceMesh.area(data);
+                vertices=ByteBuffer.allocateDirect(Math.max(4,data.length*4)).order(ByteOrder.nativeOrder()).asFloatBuffer();
+                vertices.put(data).flip();coverageValues=coverageArray==null?null:buffer(coverageArray);
+                if(finalQuality)progress.accept(72,"Геометрия готова");
+                return;
+            }
             if(finalQuality){
                 progress.accept(5,"Подготовка измерений");
                 float[] raw=SurfaceMesh.build(s.xyz,s.normals,SurfaceMesh.STEP);
@@ -285,6 +307,7 @@ public final class MainActivity extends Activity {
                             MeshData prior = meshData;
                             // красный черновик не должен попасть в итоговый просмотр или экспорт.
                             if(highQuality){meshData=made;ui.post(()->{if(scanId==id&&reviewing)fitReview(made.data,4);});}
+                            else if(surfaceAtlasMode)meshData=made;
                             else if(prior!=null&&prior.scan==id&&prior.edgeRevision!=made.edgeRevision&&made.count>0)meshData=made;
                             else if (prior!=null && prior.scan==id && prior.planeEpoch!=made.planeEpoch
                                 && SurfaceMesh.usableReplacement(prior.area*.85,made.area)) meshData=made;
@@ -362,7 +385,9 @@ public final class MainActivity extends Activity {
     };
     @Override public void onCreate(Bundle b) {
         super.onCreate(b);
-        neuralAssist = getIntent().getBooleanExtra(EXTRA_NEURAL_ASSIST, false);
+        surfaceAtlasMode=getIntent().getBooleanExtra(EXTRA_SURFACE_ATLAS,false);
+        map.setSurfaceAtlas(surfaceAtlasMode);
+        neuralAssist=!surfaceAtlasMode&&getIntent().getBooleanExtra(EXTRA_NEURAL_ASSIST,false);
         photos.setNeural(neuralAssist);
         ZoneGeometry.setLegacy(getIntent().getBooleanExtra(EXTRA_LEGACY_TOF,false));
         map.setExtrinsics(new SensorExtrinsics(CalibrationSettings.load(this)));

@@ -385,8 +385,36 @@ public final class SurfaceRegression {
         for(int i=0;i<d.length;i++)if(i%NeuralFusion.W>=64)d[i]=.6f;
         require(!view.sample(255.5f,100,sample),"do not interpolate across depth edges");
     }
+    private static void surfaceAtlas(){
+        SurfaceAtlas atlas=new SurfaceAtlas();
+        float[][] p=new float[64][],n=new float[64][];float[] pitch=new float[64];
+        for(int i=0;i<64;i++){
+            p[i]=new float[]{(i%8)*.025f,(i/8)*.025f,-.4f};
+            n[i]=new float[]{0,0,1};pitch[i]=.025f;
+        }
+        for(int k=0;k<6;k++)atlas.observe(p,n,pitch,new float[]{k*.04f,0,0},1L+k*500_000_000L);
+        require(atlas.charts()==1,"flat observations share one equation");
+        require(atlas.confirmed()>0&&atlas.green()>0,"independent observations confirm cells");
+        int cells=atlas.cells();
+        SurfaceAtlas.Mesh flat=SurfaceAtlas.mesh(atlas.snapshot(false),true);
+        require(flat.data.length>0&&flat.data.length/4==flat.coverage.length,"direct chart tessellation");
+        for(int i=2;i<flat.data.length;i+=4)require(Math.abs(flat.data[i]+.4f)<1e-5,"flat chart stays planar");
+        atlas.observe(p,n,pitch,new float[]{.24f,0,0},3_000_000_001L);
+        require(atlas.cells()==cells,"repeated scan does not append vertices");
+        atlas.clear();
+        for(int i=0;i<64;i++)if(i%8>=4)p[i][2]=-.65f;
+        for(int k=0;k<3;k++)atlas.observe(p,n,pitch,new float[]{k*.04f,0,0},1L+k*500_000_000L);
+        require(atlas.charts()==2,"distinct depth layers remain separate");
+        SurfaceAtlas.Mesh layers=SurfaceAtlas.mesh(atlas.snapshot(false),true);
+        atlas.clear();
+        for(int i=0;i<64;i++)p[i][2]=-.4f;
+        for(int k=0;k<15;k++)atlas.observe(p,n,pitch,new float[]{0,0,0},1L+k*500_000_000L);
+        require(atlas.confirmed()>0&&atlas.green()==0,"stationary repetitions must not become green");
+        for(int i=0;i<layers.data.length;i+=12)
+            require(Math.abs(layers.data[i+2]-layers.data[i+6])<.001f&&Math.abs(layers.data[i+2]-layers.data[i+10])<.001f,"no triangles across depth step");
+    }
     public static void main(String[] args) {
-        optics();extrinsics();persistentPlane();foreground();coverage();incremental();planarRescan();texture();meshUnify();coverageQuality();protectedMesh();internalHole();textureCompletion();detailAndSpikes();waveRegression();branchedHoles();retopology();edgeRefinement();neuralFusion();
+        optics();extrinsics();persistentPlane();foreground();coverage();incremental();planarRescan();texture();meshUnify();coverageQuality();protectedMesh();internalHole();textureCompletion();detailAndSpikes();waveRegression();branchedHoles();retopology();edgeRefinement();neuralFusion();surfaceAtlas();
         System.out.println("Surface regression checks passed");
     }
 }

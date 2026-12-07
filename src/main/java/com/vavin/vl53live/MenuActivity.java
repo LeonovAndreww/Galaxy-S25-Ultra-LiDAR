@@ -50,6 +50,16 @@ public final class MenuActivity extends Activity {
             intent.putExtra(MainActivity.EXTRA_LEGACY_TOF,legacy.isChecked());
             startActivity(intent);
         });
+        Button surface=new Button(this);
+        surface.setAllCaps(false);surface.setText("Поверхностное сканирование (эксперимент)");
+        surface.setOnClickListener(v->{
+            Intent intent=new Intent(this,MainActivity.class);
+            intent.putExtra(MainActivity.EXTRA_SURFACE_ATLAS,true);
+            intent.putExtra(MainActivity.EXTRA_NEURAL_ASSIST,false);
+            intent.putExtra(MainActivity.EXTRA_LEGACY_TOF,legacy.isChecked());
+            startActivity(intent);
+        });
+        root.addView(surface,new LinearLayout.LayoutParams(-1,dp(64)));
         Button macro = new Button(this);
         macro.setAllCaps(false);
         macro.setText("Макросканирование");

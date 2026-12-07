@@ -184,7 +184,9 @@ final class MeshUnify {
         }
         return out.result();
     }
-    static float[] repair(float[] mesh){
+    static float[] repair(float[] mesh){return repair(mesh,true);}
+    static float[] repairSurface(float[] mesh){return repair(mesh,false);}
+    private static float[] repair(float[] mesh,boolean fillLargeContours){
         if(mesh.length==0)return mesh;
         float[] welded=splitJunctions(weld(mesh));
         MeshPolish.Topology t=new MeshPolish.Topology(welded);t.normals();
@@ -216,7 +218,8 @@ final class MeshUnify {
         }
         // Re-index after hole filling to remove duplicate triangles and reject
         // degenerate caps. The measured exterior remains an open boundary.
-        float[] filled=HoleFill.fillInterior(closeCorners(closeCorners(out.result())));
+        float[] corners=closeCorners(closeCorners(out.result()));
+        float[] filled=fillLargeContours?HoleFill.fillInterior(corners):corners;
         MeshPolish.Topology finalMesh=new MeshPolish.Topology(filled);
         Output clean=new Output(filled.length);
         float[][] finalPositions=positions(finalMesh);
