@@ -56,7 +56,12 @@ public final class MenuActivity extends Activity {
         macro.setEnabled(false);
         LinearLayout.LayoutParams mp = new LinearLayout.LayoutParams(-1, dp(56));
         mp.topMargin = dp(20);
-        root.addView(macro, mp);
+        root.addView(macro,mp);
+        Button settings=new Button(this);
+        settings.setAllCaps(false);settings.setText("Настройки");
+        settings.setOnClickListener(v->new android.app.AlertDialog.Builder(this).setTitle("Настройки")
+            .setItems(new String[]{"Смещение камеры относительно сенсора"},(d,i)->CalibrationSettings.show(this)).show());
+        root.addView(settings,new LinearLayout.LayoutParams(-1,dp(52)));
         setContentView(root);
     }
 }

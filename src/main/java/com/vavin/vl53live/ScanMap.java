@@ -18,6 +18,17 @@ final class ScanMap {
         final long firstNs;
         boolean confirmed, tentative;
         float[] confirmedOrigin;
+        PlaneMap.Plane plane;
+        long planeKey;
+        float coverageFloor;
+        private int projectedRevision=-1;
+        private float[] projected;
+        float[] position() {
+            if(plane==null) return p;
+            if(projected==null||projectedRevision!=plane.revision) {projected=plane.project(p);projectedRevision=plane.revision;}
+            return projected;
+        }
+        float[] normal() {return plane==null?n:plane.normal();}
         Point(float[] p, float[] n, int frame, long ns) {
             this.p = p.clone();
             this.n = n.clone();
@@ -31,6 +42,7 @@ final class ScanMap {
             // поправляем точку вдоль нормали: повторный проход не должен перетаскивать всю поверхность.
             if (last == frame) return;
             // один ключевой кадр считается одним независимым наблюдением.
+            if(plane==null) {
             float r = dot(sub(a, p), n);
             w *= Math.min(1, .010f / Math.max(.0001f, Math.abs(r)));
             float alpha = w / (Math.min(weight,confirmed ? 12f : 5f) + w);
@@ -44,6 +56,7 @@ final class ScanMap {
             if(confirmedOrigin!=null) {
                 float[] d=sub(p,confirmedOrigin);float length=norm(d);
                 if(length>.012f) for(int j=0;j<3;j++) p[j]=confirmedOrigin[j]+d[j]*.012f/length;
+            }
             }
             weight = Math.min(16, weight + w);
             if (last != frame) {
@@ -87,10 +100,17 @@ final class ScanMap {
     static final class Snapshot {
         final float[] xyz, normals, path, bias, coverage;
         final int frames, pending, merged, rejected, registered, confirmed;
+        final int planeEpoch;
+        final PlaneMap.View[] planes;
         final float travel, correction;
         final Sample latest;
         Snapshot(float[] xyz, float[] normals, float[] path, float[] coverage, int frames, float travel, Sample latest,
             int pending, int merged, int rejected, int registered, float correction, float[] bias,int confirmed) {
+            this(xyz,normals,path,coverage,frames,travel,latest,pending,merged,rejected,registered,correction,bias,confirmed,0,new PlaneMap.View[0]);
+        }
+        Snapshot(float[] xyz,float[] normals,float[] path,float[] coverage,int frames,float travel,Sample latest,
+            int pending,int merged,int rejected,int registered,float correction,float[] bias,int confirmed,int planeEpoch,PlaneMap.View[] planes) {
+            this.planeEpoch=planeEpoch;this.planes=planes;
             this.confirmed=confirmed;
             this.coverage = coverage;
             this.bias = bias.clone();
@@ -109,6 +129,9 @@ final class ScanMap {
     }
     private final HashMap<Long, ArrayList<Point>> grid = new HashMap<> ();
     private final CoverageMap coverage = new CoverageMap();
+    private final PlaneMap planes=new PlaneMap();
+    private SensorExtrinsics extrinsics=SensorExtrinsics.IDENTITY;
+    synchronized void setExtrinsics(SensorExtrinsics value) {extrinsics=value;}
     private final ArrayList<Sample> poses = new ArrayList<> ();
     private Sample latest, lastPath, lastKey;
     private DepthFrame lastDepth;
@@ -118,6 +141,7 @@ final class ScanMap {
     synchronized void clear() {
         grid.clear();
         coverage.clear();
+        planes.clear();
         poses.clear();
         latest = lastPath = lastKey = null;
         lastDepth = null;
@@ -215,17 +239,22 @@ final class ScanMap {
         return find(p,n,tangent,plane,confirmedOnly,false);
     }
     private Point find(float[] p,float[] n,float tangent,float plane,boolean confirmedOnly,boolean pendingOnly) {
+        return find(p,n,tangent,plane,confirmedOnly,pendingOnly,false);
+    }
+    private Point find(float[] p,float[] n,float tangent,float plane,boolean confirmedOnly,boolean pendingOnly,boolean excludePlanar) {
         Point best = null;
         float score = Float.MAX_VALUE;
         int x = cell(p[0]), y = cell(p[1]), z = cell(p[2]);
-        int reach = (int) Math.ceil(Math.hypot(tangent, plane) / CELL);
+        int reach=(int)Math.ceil((Math.hypot(tangent,plane)+(planes.epoch()>0&&!excludePlanar?.012:0))/CELL);
         for (int i = - reach; i <= reach; i++) for (int j = - reach; j <= reach; j++) for (int k = - reach; k <= reach; k++) {
             ArrayList<Point> points = grid.get(packed(x + i, y + j, z + k));
             if (points == null) continue;
             for (Point a: points) {
-                if ((confirmedOnly && !a.confirmed) || (pendingOnly && a.confirmed) || dot(a.n,n)<(confirmedOnly ? .70f : .78f)) continue;
-                float[] d = sub(p, a.p);
-                float h = dot(d, a.n), l = Math.max(0, dot(d, d) - h * h);
+                if ((confirmedOnly&&!a.confirmed)||(pendingOnly&&a.confirmed)||(excludePlanar&&a.plane!=null)) continue;
+                float[] normal=a.normal();
+                if(dot(normal,n)<(confirmedOnly?.70f:.78f)) continue;
+                float[] d=sub(p,a.position());
+                float h=dot(d,normal),l=Math.max(0,dot(d,d)-h*h);
                 if (Math.abs(h) > plane || l > tangent * tangent) continue;
                 float s = l + h * h * 2.0f;
                 if (s < score) {
@@ -240,18 +269,20 @@ final class ScanMap {
     // The sign matters: a closer return can be a real object on top of that surface.
     private boolean behindCoveredSurface(float[] p,float[] n,float[] camera,float minDepth) {
         Point front=find(p,n,.028f,.055f,true);
-        if(front==null || dot(sub(p,front.p),front.n)>=-minDepth) return false;
-        float[] view=sub(camera,front.p);
-        if(dot(view,front.n)<.40f*norm(view)) return false;
-        if(coverage.confidence(front.p,front.n)<.50f) return false;
+        if(front==null) return false;
+        float[] fp=front.position(),fn=front.normal();
+        if(dot(sub(p,fp),fn)>=-minDepth) return false;
+        float[] view=sub(camera,fp);
+        if(dot(view,fn)<.40f*norm(view)) return false;
+        if(coverage.confidence(fp,fn)<.50f) return false;
         int x=cell(front.p[0]),y=cell(front.p[1]),z=cell(front.p[2]),support=0;
         for(int dx=-1;dx<=1;dx++) for(int dy=-1;dy<=1;dy++) for(int dz=-1;dz<=1;dz++) {
             ArrayList<Point> list=grid.get(packed(x+dx,y+dy,z+dz));
             if(list==null) continue;
             for(Point a:list) {
-                if(!a.confirmed || dot(a.n,front.n)<.88f) continue;
-                float[] d=sub(a.p,front.p);
-                if(dot(d,d)>.030f*.030f || Math.abs(dot(d,front.n))>.008f) continue;
+                if(!a.confirmed||dot(a.normal(),fn)<.88f) continue;
+                float[] d=sub(a.position(),fp);
+                if(dot(d,d)>.030f*.030f||Math.abs(dot(d,fn))>.008f) continue;
                 if(++support>=3) return true;
             }
         }
@@ -312,10 +343,62 @@ final class ScanMap {
         while (it.hasNext()) {
             ArrayList<Point> list = it.next();
             int n = list.size();
-            list.removeIf(p -> !p.confirmed && serial - p.last > 60);
+            list.removeIf(p->{if(!p.confirmed&&serial-p.last>60) {planes.detach(p);return true;}return false;});
             total -= n - list.size();
             if (list.isEmpty()) it.remove();
         }
+    }
+    // Adopt existing surfels once a persistent plane is confirmed; compact duplicates in the same UV cell.
+    private void adoptPlanes() {
+        ArrayList<Point> all=new ArrayList<>();
+        for(ArrayList<Point> list:grid.values()) all.addAll(list);
+        all.sort((a,b)->a.confirmed!=b.confirmed?(a.confirmed?-1:1):Integer.compare(b.hits,a.hits));
+        for(Point point:all) {
+            if(point.plane!=null||point.tentative) continue;
+            PlaneMap.Plane plane=planes.find(point.p,point.n,.012f);
+            if(plane==null) continue;
+            long key=plane.sampleKey(point.p);
+            Point old=plane.cells.get(key);
+            if(point.confirmed) point.coverageFloor=Math.max(point.coverageFloor,coverage.confidence(point.p,point.n));
+            if(old==null) {point.plane=plane;point.planeKey=key;plane.cells.put(key,point);continue;}
+            if(point.confirmed&&!old.confirmed) {
+                // Prefer confirmed physical evidence if the existing cell was provisional.
+                point.coverageFloor=Math.max(point.coverageFloor,old.coverageFloor);
+                removePoint(old);point.plane=plane;point.planeKey=key;plane.cells.put(key,point);
+            } else {
+                old.hits=Math.max(old.hits,point.hits);old.weight=Math.max(old.weight,point.weight);
+                old.coverageFloor=Math.max(old.coverageFloor,point.coverageFloor);
+                removePoint(point);
+            }
+        }
+    }
+    private Point adoptCell(PlaneMap.Plane plane,long key,float[] position) {
+        int x=cell(position[0]),y=cell(position[1]),z=cell(position[2]);
+        ArrayList<Point> compatible=new ArrayList<>();
+        Point best=null;
+        for(int dx=-1;dx<=1;dx++) for(int dy=-1;dy<=1;dy++) for(int dz=-1;dz<=1;dz++) {
+            ArrayList<Point> list=grid.get(packed(x+dx,y+dy,z+dz));
+            if(list==null) continue;
+            for(Point p:list) {
+                if(p.plane!=null||p.tentative||plane.sampleKey(p.p)!=key||!plane.compatible(p.p,p.n,.012f)) continue;
+                compatible.add(p);
+                if(best==null||(p.confirmed&&!best.confirmed)||(p.confirmed==best.confirmed&&p.hits>best.hits)) best=p;
+            }
+        }
+        if(best==null) return null;
+        for(Point p:compatible) {
+            if(p.confirmed) best.coverageFloor=Math.max(best.coverageFloor,coverage.confidence(p.p,p.n));
+            best.coverageFloor=Math.max(best.coverageFloor,p.coverageFloor);
+            if(p!=best) removePoint(p);
+        }
+        best.plane=plane;best.planeKey=key;plane.cells.put(key,best);
+        return best;
+    }
+    private void removePoint(Point p) {
+        long k=bucket(p.p);ArrayList<Point> list=grid.get(k);
+        if(list==null||!list.remove(p)) return;
+        if(list.isEmpty()) grid.remove(k);
+        planes.detach(p);total--;if(p.confirmed) confirmedCount--;
     }
     /** отклоняем кадр при явном конфликте перекрывающихся измерений; отсутствие перекрытия не ошибка. */
     private boolean consistent(float[][] world, float[][] normals, int valid, int centerMm) {
@@ -328,7 +411,7 @@ final class ScanMap {
             if (world[i] == null || normals[i] == null) continue;
             Point p = find(world[i], normals[i], .025f, .060f, true);
             if (p == null) continue;
-            float r = Math.abs(dot(sub(world[i], p.p), p.n));
+            float r=Math.abs(dot(sub(world[i],p.position()),p.normal()));
             residuals[count++] = r;
             if (r > threshold) bad++;
         }
@@ -354,14 +437,15 @@ final class ScanMap {
             if (world[i] == null || normals[i] == null) continue;
             Point old = find(world[i], normals[i], .032f, .032f, true);
             if (old == null) continue;
-            float r = dot(sub(world[i], old.p), old.n);
+            float[] on=old.normal();
+            float r=dot(sub(world[i],old.position()),on);
             if (Math.abs(r) > .028f) continue;
             float w = Math.min(1, .012f / Math.max(.0001f, Math.abs(r)));
             residual[count] = r;
-            ns[count++] = old.n;
+            ns[count++] = on;
             for (int j = 0; j < 3; j++) {
-                for (int k = 0; k < 3; k++) a[j][k] += w * old.n[j] * old.n[k];
-                a[j][3] -= w * old.n[j] * r;
+                for (int k = 0; k < 3; k++) a[j][k] += w * on[j] * on[k];
+                a[j][3] -= w * on[j] * r;
             }
         }
         if (count <Math.max(10,(int) Math.ceil(valid * .40))) return new float[3];
@@ -424,12 +508,12 @@ final class ScanMap {
         DepthQuality.Result quality = DepthQuality.inspect(f, near, far, fov);
         float[][] world = new float[64][], normals = new float[64][];
         int valid = quality.valid;
-        float[] camera = t;
+        float[] camera=extrinsics.origin(t,q);
         rejected += quality.raw - valid;
         for (int i = 0; i < 64; i++) {
             if (quality.points[i] == null) continue;
-            world[i] = transform(quality.points[i], camera, q);
-            normals[i] = transform(quality.normals[i], new float[3], q);
+            world[i]=transform(extrinsics.point(quality.points[i]),t,q);
+            normals[i]=transform(extrinsics.direction(quality.normals[i]),new float[3],q);
             normalize(normals[i]);
         }
         if (valid < 6) return 0;
@@ -465,20 +549,47 @@ final class ScanMap {
         }
         conflicts = 0;
         lastConflictNs = 0;
-        lastAlignment = alignmentLength;
+        lastAlignment=alignmentLength;
+        if(alignmentLength>0) camera=sum(camera,localAlignment);
+        int epoch=planes.epoch();
+        PlaneMap.Plane[] assigned=planes.observe(world,normals,quality.tentative,serial);
+        if(planes.epoch()!=epoch) adoptPlanes();
         int accepted = 0;
         for (int i = 0; i < 64; i++) {
             if (world[i] == null) continue;
             float[] p = world[i], n = normals[i];
+            PlaneMap.Plane plane=assigned[i];
+            if(plane!=null) {
+                long key=plane.sampleKey(p);
+                Point old=plane.sample(p);
+                if(old==null) old=adoptCell(plane,key,p);
+                float residual=Math.abs(plane.residual(p));
+                if(old==null && total<LIMIT) {
+                    old=new Point(plane.project(p),plane.normal(),serial,f.timeNs);
+                    old.plane=plane;old.planeKey=key;
+                    plane.cells.put(key,old);plane.cover(p);insert(old);accepted++;
+                } else if(old!=null && old.last!=serial) {
+                    boolean confirmed=old.confirmed;
+                    old.merge(p,n,serial,f.timeNs,1,fastReliable);
+                    if(!confirmed&&old.confirmed) confirmedCount++;
+                    if(old.confirmed) {
+                        coverage.record(old.position(),old.normal(),camera,f.timeNs,travel,residual);
+                        old.coverageFloor=Math.max(old.coverageFloor,coverage.confidence(old.position(),old.normal()));
+                    }
+                    merged++;accepted++;
+                }
+                continue;
+            }
+            if(planes.overlapsConfirmed(p)) {rejected++;continue;}
             float planeTol = clamp(.016f + Math.max(0,f.mm[i]*.001f-.2f)*.020f,.016f,.026f);
             // Merge with an established surface first. Keep the perpendicular gate tighter
             // than the lateral sampling radius so a second depth layer is not averaged in.
-            Point old=find(p,n,tangentRadius,planeTol,true);
-            if(old==null) old=establishedSurface(p,n,planeTol);
+            Point old=find(p,n,tangentRadius,planeTol,true,false,true);
+            if(old==null) {old=establishedSurface(p,n,planeTol);if(old!=null&&old.plane!=null) old=null;}
             if(old==null) {
                 // Check occlusion before promoting a provisional rear layer.
-                if(behindCoveredSurface(p,n,t,planeTol)) {rejected++;continue;}
-                old=find(p,n,tangentRadius,Math.min(planeTol,.018f),false,true);
+                if(behindCoveredSurface(p,n,camera,planeTol)) {rejected++;continue;}
+                old=find(p,n,tangentRadius,Math.min(planeTol,.018f),false,true,true);
             }
             // каждая зона tof участвует в физическом кадре только один раз;
             // расширенный поиск не должен склеивать соседние зоны в один surfel.
@@ -492,11 +603,11 @@ final class ScanMap {
                 old.merge(p,n,serial,f.timeNs,w,fastReliable && !quality.tentative[i]);
                 if (!alreadyConfirmed && old.confirmed) confirmedCount++;
                 move(old, previousBucket);
-                if(old.confirmed) coverage.record(old.p,old.n,t,f.timeNs,travel,residual);
+                if(old.confirmed) coverage.record(old.p,old.n,camera,f.timeNs,travel,residual);
                 merged++;
                 accepted++;
             }
-            else if (behindCoveredSurface(p,n,t,planeTol)) {
+            else if (behindCoveredSurface(p,n,camera,planeTol)) {
                 rejected++;
             }
             // повторное измерение противоречит уже подтверждённой поверхности.
@@ -543,12 +654,14 @@ final class ScanMap {
                 Point stable=find(p.p,p.n,.028f,.022f,true);
                 if(stable==null) stable=establishedSurface(p.p,p.n,.022f);
                 if(stable!=null) continue;
-                if(latest!=null && behindCoveredSurface(p.p,p.n,latest.t,.012f)) continue;
+                if(latest!=null && behindCoveredSurface(p.position(),p.normal(),extrinsics.origin(latest.t,latest.q),.012f)) continue;
             }
             if (i >= n) break;
-            System.arraycopy(p.p, 0, xyz, i * 3, 3);
-            System.arraycopy(p.n, 0, normal, i * 3, 3);
-            grade[i] = p.confirmed ? coverage.confidence(p.p,p.n) : 0;
+            float[] position=p.position(),direction=p.normal();
+            System.arraycopy(position,0,xyz,i*3,3);
+            System.arraycopy(direction,0,normal,i*3,3);
+            if(p.confirmed) p.coverageFloor=Math.max(p.coverageFloor,coverage.confidence(position,direction));
+            grade[i]=p.confirmed?p.coverageFloor:0;
             i++;
         }
         if (i != n) {
@@ -559,7 +672,7 @@ final class ScanMap {
         int j = 0;
         for (Sample p: poses) for (float v: p.t) path[j++] = v;
         return new Snapshot(xyz, normal, path, grade, frames, travel, latest, total - confirmedCount, merged, rejected, registered,
-            correction, bias,confirmedCount);
+            correction,bias,confirmedCount,planes.epoch(),planes.snapshot());
     }
     synchronized ArrayList<Sample> samples() {
         return new ArrayList<> (poses);

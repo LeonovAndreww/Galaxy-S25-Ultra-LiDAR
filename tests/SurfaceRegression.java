@@ -133,8 +133,62 @@ public final class SurfaceRegression {
         float[] z=PhotoMesh.depthBuffer(blocker,a);
         require(!PhotoMesh.visible(a,z,new float[]{0,0,-.4f},new float[3]),"offscreen triangle must still occlude");
     }
+    private static void extrinsics() {
+        SensorExtrinsics e=new SensorExtrinsics(SensorExtrinsics.S25);
+        float[] p=e.point(new float[]{0,0,-.4f});
+        require(Math.abs(p[0]+.016f)<1e-6f&&Math.abs(p[1]-.018f)<1e-6f&&Math.abs(p[2]+.4f)<1e-6f,
+            "camera-relative offset must be inverted for ToF coordinates");
+        float s=(float)Math.sqrt(.5);
+        float[] origin=e.origin(new float[]{1,2,3},new float[]{0,0,s,s});
+        require(Math.abs(origin[0]-.982f)<1e-5f&&Math.abs(origin[1]-1.984f)<1e-5f,
+            "baseline must rotate with the camera pose");
+        float[] direction=new SensorExtrinsics(new float[]{16,-18,0,0,0,90}).direction(new float[]{1,0,0});
+        require(Math.abs(direction[0])<1e-5f&&Math.abs(direction[1]-1)<1e-5f,"rotation must not translate normals");
+    }
+    private static void persistentPlane() {
+        PlaneMap map=new PlaneMap();
+        float[][] points=new float[64][],normals=new float[64][];
+        boolean[] tentative=new boolean[64];
+        for(int i=0;i<64;i++) {
+            points[i]=new float[]{(i%8-3.5f)*.03f,(i/8-3.5f)*.03f,-.4f};
+            normals[i]=new float[]{0,0,1};
+        }
+        PlaneMap.Plane[] assigned=null;
+        for(int frame=1;frame<=3;frame++) assigned=map.observe(points,normals,tentative,frame);
+        PlaneMap.Plane plane=assigned[0];
+        require(plane!=null&&map.epoch()==1,"three coherent observations must activate one plane");
+        long[] keys=new long[64];
+        for(int i=0;i<64;i++) {
+            require(assigned[i]==plane,"all coplanar observations share one equation");
+            keys[i]=plane.sampleKey(points[i]);
+        }
+        for(int frame=4;frame<=24;frame++) {
+            for(int i=0;i<64;i++) points[i][2]=-.4f+(i%2==0?.006f:-.006f)+(frame%2)*.001f;
+            assigned=map.observe(points,normals,tentative,frame);
+            require(map.epoch()==1,"rescan must not create another plane");
+            for(int i=0;i<64;i++) {
+                require(assigned[i]==plane&&plane.sampleKey(points[i])==keys[i],"same measured footprint retains its cells");
+                require(Math.abs(plane.residual(plane.project(points[i])))<1e-6f,"projection lies on shared plane");
+            }
+        }
+        require(map.find(new float[]{0,0,-.365f},new float[]{0,0,1},.014f)==null,
+            "a 35 mm protrusion must not be absorbed by the table");
+        ScanMap scan=new ScanMap();
+        float[] camera={0,0,0},q={0,0,0,1};
+        for(int i=0;i<12;i++) scan.add(frame((i+1)*200_000_000L,i%2,false),camera,q,200,850,45,false,false);
+        ScanMap.Snapshot first=scan.snapshot();
+        require(first.planes.length==1&&first.confirmed>20,"plane map is integrated with physical scan");
+        for(int i=12;i<36;i++) scan.add(frame((i+1)*200_000_000L,i%2,false),camera,q,200,850,45,false,false);
+        ScanMap.Snapshot after=scan.snapshot();
+        require(after.planes.length==1&&after.confirmed<=first.confirmed+8,"repeat scans must not continuously add vertices");
+        for(int i=0;i<after.confirmed;i++) {
+            float[] v=java.util.Arrays.copyOfRange(after.xyz,i*3,i*3+3);
+            require(Math.abs(after.planes[0].residual(v))<.002f,"rescan preserves a single flat physical surface");
+        }
+        scan.clear();require(scan.snapshot().planes.length==0,"new scan clears the plane map");
+    }
     public static void main(String[] args) {
-        optics();foreground();coverage();incremental();planarRescan();texture();
+        optics();extrinsics();persistentPlane();foreground();coverage();incremental();planarRescan();texture();
         System.out.println("Surface regression checks passed");
     }
 }

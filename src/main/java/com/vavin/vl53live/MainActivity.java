@@ -122,7 +122,7 @@ public final class MainActivity extends Activity {
     private volatile int attemptedScan = - 1, attemptedFrames = - 1;
     private volatile boolean attemptedFinal;
     private static final class MeshData {
-        final int scan, frames, count, confirmed;
+        final int scan,frames,count,confirmed,planeEpoch;
         final boolean finalQuality, rapid;
         final double area;
         final FloatBuffer vertices, coverageValues;
@@ -132,12 +132,12 @@ public final class MainActivity extends Activity {
                 java.util.function.UnaryOperator<float[]> assist) {
             this.scan = scan;
             frames = s.frames;
-            confirmed=s.confirmed;
+            confirmed=s.confirmed;planeEpoch=s.planeEpoch;
             this.finalQuality = finalQuality;
             this.rapid = fastScan;
             correction = s.bias;
             boolean refine=!finalQuality && previous!=null && previous.scan==scan && !previous.finalQuality
-                && previous.count>0 && previous.rapid==fastScan && previous.referencePoints.length>=36
+                && previous.count>0 && previous.rapid==fastScan && previous.planeEpoch==planeEpoch && previous.referencePoints.length>=36
                 && !SurfaceRefinement.hasExpansion(previous.referencePoints,previous.referenceNormals,s);
             float[] polished,coverageFloor=null;
             if(refine) {
@@ -155,14 +155,16 @@ public final class MainActivity extends Activity {
                 if(!finalQuality && previous!=null && previous.scan==scan && !previous.finalQuality
                     && previous.referencePoints.length>=36 && previous.count>0) {
                     SurfaceRefinement.Transfer transfer=SurfaceRefinement.preserveExpansion(polished,previous.data,previous.coverageArray);
-                    polished=transfer.mesh;
+                    if(previous.planeEpoch==planeEpoch) polished=transfer.mesh;
                     coverageFloor=transfer.coverage;
                 }
+                polished=PlaneMap.constrain(polished,s.planes);
                 referenceMesh=polished;
                 referencePoints=java.util.Arrays.copyOf(s.xyz,s.confirmed*3);
                 referenceNormals=java.util.Arrays.copyOf(s.normals,s.confirmed*3);
             }
-            data=assist==null?polished:assist.apply(polished);
+            if(refine) polished=PlaneMap.constrain(polished,s.planes);
+            data=assist==null?polished:PlaneMap.constrain(assist.apply(polished),s.planes);
             count = data.length / SurfaceMesh.STRIDE;
             area = SurfaceMesh.area(data);
             vertices = ByteBuffer.allocateDirect(Math.max(4, data.length * 4)).order(ByteOrder.nativeOrder()).asFloatBuffer();
@@ -219,6 +221,8 @@ public final class MainActivity extends Activity {
                             MeshData prior = meshData;
                             // красный черновик не должен попасть в итоговый просмотр или экспорт.
                             if (highQuality && (prior == null || !prior.finalQuality)) meshData = made;
+                            else if (prior!=null && prior.scan==id && prior.planeEpoch!=made.planeEpoch
+                                && SurfaceMesh.usableReplacement(prior.area*.85,made.area)) meshData=made;
                             else if (SurfaceMesh.usableReplacement(prior != null && prior.scan == id ?(highQuality ?
                                 prior.area * .85: prior.area): 0, made.area)) meshData = made;
                             else Log.w(TAG, "Empty or shrunken mesh rebuild; retaining previous surface");
@@ -286,6 +290,7 @@ public final class MainActivity extends Activity {
         super.onCreate(b);
         neuralAssist = getIntent().getBooleanExtra(EXTRA_NEURAL_ASSIST, false);
         ZoneGeometry.setLegacy(getIntent().getBooleanExtra(EXTRA_LEGACY_TOF,false));
+        map.setExtrinsics(new SensorExtrinsics(CalibrationSettings.load(this)));
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         getWindow().setStatusBarColor(0xff151515);
         getWindow().setNavigationBarColor(0xff151515);
