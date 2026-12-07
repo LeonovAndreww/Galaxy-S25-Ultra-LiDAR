@@ -53,17 +53,20 @@ final class SpikeFilter {
                 next[i]=ScanMap.sub(v.p,SeamJoin.scale(normal,ScanMap.clamp(h*.88f,-.045f,.045f)));
             }
             // Allow steep spikes to flatten, but do not reverse or collapse faces.
-            ArrayDeque<Integer> queue=new ArrayDeque<>();boolean[] queued=new boolean[t.index.length/3];
-            for(int i=0;i<t.index.length;i+=3)if(!safe(t,next,i)){queue.add(i);queued[i/3]=true;}
-            while(!queue.isEmpty()){
-                int i=queue.removeFirst();queued[i/3]=false;if(safe(t,next,i))continue;
-                for(int j=0;j<3;j++){
-                    int k=t.index[i+j];MeshPolish.Vertex v=t.vertices.get(k);
-                    if(next[k]==v.p)continue;next[k]=v.p;
-                    for(int q:v.faces)if(!queued[q/3]){queue.add(q);queued[q/3]=true;}
-                }
-            }
+            protectFlatten(t,next);
             for(int i=0;i<next.length;i++)t.vertices.get(i).p=next[i];
+        }
+    }
+    static void protectFlatten(MeshPolish.Topology t,float[][] next){
+        ArrayDeque<Integer> queue=new ArrayDeque<>();boolean[] queued=new boolean[t.index.length/3];
+        for(int i=0;i<t.index.length;i+=3)if(!safe(t,next,i)){queue.add(i);queued[i/3]=true;}
+        while(!queue.isEmpty()){
+            int i=queue.removeFirst();queued[i/3]=false;if(safe(t,next,i))continue;
+            for(int j=0;j<3;j++){
+                int k=t.index[i+j];MeshPolish.Vertex v=t.vertices.get(k);
+                if(next[k]==v.p)continue;next[k]=v.p;
+                for(int q:v.faces)if(!queued[q/3]){queue.add(q);queued[q/3]=true;}
+            }
         }
     }
     private static boolean safe(MeshPolish.Topology t,float[][] p,int i){

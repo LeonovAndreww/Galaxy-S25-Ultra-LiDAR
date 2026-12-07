@@ -230,6 +230,17 @@ final class PlaneMap {
             float[] d=ScanMap.sub(p,origin);
             return ScanMap.dot(d,n)-a*ScanMap.dot(d,u)-b*ScanMap.dot(d,v)-c;
         }
+        boolean surrounded(float[] p) {
+            float[] d=ScanMap.sub(p,origin);
+            int x=cell(ScanMap.dot(d,u),STEP),y=cell(ScanMap.dot(d,v),STEP),mask=0,count=0;
+            for(int i=-3;i<=3;i++)for(int j=-3;j<=3;j++){
+                if((i==0&&j==0)||i*i+j*j>10||!cells.contains(key(x+i,y+j)))continue;
+                count++;mask|=1<<(((int)Math.floor((Math.atan2(j,i)+Math.PI)*4/Math.PI))&7);
+            }
+            if(count<4||Integer.bitCount(mask)<4)return false;
+            for(int k=0;k<8;k++)if((mask&((1<<k)|(1<<((k+1)&7))|(1<<((k+2)&7))|(1<<((k+3)&7))))==0)return false;
+            return true;
+        }
         boolean covered(float[] p) {
             float[] d=ScanMap.sub(p,origin);
             int x=cell(ScanMap.dot(d,u),STEP),y=cell(ScanMap.dot(d,v),STEP);
@@ -252,15 +263,26 @@ final class PlaneMap {
             if((i&255)==0&&Thread.currentThread().isInterrupted()) return mesh;
             MeshPolish.Vertex vertex=topology.vertices.get(i);
             next[i]=vertex.p;
-            View best=null;float error=.014f,shift=0;
+            View best=null;float error=Float.POSITIVE_INFINITY,shift=0;
             for(View plane:planes) {
-                if(Math.abs(ScanMap.dot(vertex.n,plane.normal))<.86f) continue;
-                float r=plane.residual(vertex.p);
-                if(Math.abs(r)<=error&&plane.covered(vertex.p)) {best=plane;error=Math.abs(r);shift=r;}
+                float r=plane.residual(vertex.p),abs=Math.abs(r);
+                if(abs>=error||abs>.045f)continue;
+                boolean direct=abs<=.014f&&Math.abs(ScanMap.dot(vertex.n,plane.normal))>=.86f&&plane.covered(vertex.p);
+                if(!direct){
+                    if(!plane.surrounded(vertex.p))continue;
+                    int support=0,relief=0;
+                    for(int j:vertex.adjacent){
+                        float h=plane.residual(topology.vertices.get(j).p);
+                        if(Math.abs(h)<=.012f)support++;
+                        else if(h*r>0&&Math.abs(h)>.020f)relief++;
+                    }
+                    if(support<2||support<vertex.adjacent.size()*.40f||relief>=Math.max(2,vertex.adjacent.size()/2))continue;
+                }
+                best=plane;error=abs;shift=r;
             }
             if(best!=null) next[i]=ScanMap.sub(vertex.p,scale(best.n,shift));
         }
-        MeshPolish.protect(topology,next);
+        SpikeFilter.protectFlatten(topology,next);
         float[] out=mesh.clone();
         for(int i=0;i<topology.index.length;i++) System.arraycopy(next[topology.index[i]],0,out,i*4,3);
         return out;

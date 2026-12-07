@@ -103,7 +103,7 @@ final class MeshDetail {
             if(count<3)continue;
             System.arraycopy(values,0,sorted,0,count);Arrays.sort(sorted,0,count);float median=sorted[count/2],sum=0,w=0;int agree=0;
             for(int j=0;j<count;j++)if(Math.abs(values[j]-median)<=.004f){sum+=values[j]*weights[j];w+=weights[j];agree++;}
-            if(agree>=Math.max(3,(int)Math.ceil(count*.75f))&&w>0)next[i]=ScanMap.sum(a.p,SeamJoin.scale(a.n,ScanMap.clamp(sum/w*.6f,-.003f,.003f)));
+            if(agree>=Math.max(3,(int)Math.ceil(count*.75f))&&w>0)next[i]=ScanMap.sum(a.p,SeamJoin.scale(a.n,ScanMap.clamp(sum/w*.35f,-.0012f,.0012f)));
         }
         MeshPolish.protect(t,next);
         for(int i=0;i<t.index.length;i++)System.arraycopy(next[t.index[i]],0,out,i*4,3);

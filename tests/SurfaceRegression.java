@@ -292,8 +292,39 @@ public final class SurfaceRegression {
         MeshPolish.Topology t=new MeshPolish.Topology(fan);SpikeFilter.apply(t,3);
         require(Math.abs(t.vertices.get(t.index[0]).p[2])<.004f,"isolated pyramid must flatten");
     }
+    private static void waveRegression(){
+        int size=12,at=0;
+        float[] mesh=new float[(size-1)*(size-1)*24];
+        for(int y=0;y<size-1;y++)for(int x=0;x<size-1;x++){
+            int[][] tri={{0,0},{1,0},{1,1},{0,0},{1,1},{0,1}};
+            for(int[] d:tri){
+                int a=x+d[0],b=y+d[1];
+                mesh[at++]=a*.012f;mesh[at++]=b*.012f;
+                mesh[at++]=(float)(.009*Math.sin(a*1.1)*Math.cos(b*.8));mesh[at++]=1;
+            }
+        }
+        MeshPolish.Topology t=new MeshPolish.Topology(mesh);
+        double before=0,after=0;int samples=0;
+        for(MeshPolish.Vertex v:t.vertices)if(v.p[0]>.025f&&v.p[0]<.105f&&v.p[1]>.025f&&v.p[1]<.105f){before+=v.p[2]*v.p[2];samples++;}
+        WaveFilter.apply(t,5);
+        for(MeshPolish.Vertex v:t.vertices)if(v.original[0]>.025f&&v.original[0]<.105f&&v.original[1]>.025f&&v.original[1]<.105f)after+=v.p[2]*v.p[2];
+        require(samples>0&&after<before*.65,"multi-vertex corrugation must decrease");
+    }
+    private static void branchedHoles(){
+        float[] mesh=new float[14*24];int at=0;
+        // Two missing cells touch at a single vertex (boundary degree four).
+        for(int y=0;y<4;y++)for(int x=0;x<4;x++){
+            if((x==1&&y==1)||(x==2&&y==2))continue;
+            int[][] tri={{0,0},{1,0},{1,1},{0,0},{1,1},{0,1}};
+            for(int[] d:tri){mesh[at++]=(x+d[0])*.025f;mesh[at++]=(y+d[1])*.025f;mesh[at++]=0;mesh[at++]=1;}
+        }
+        float[] filled=HoleFill.fillInterior(mesh);
+        require(filled.length==mesh.length+48,"touching holes must be repaired independently");
+        require(Math.abs(SurfaceMesh.area(filled)-.01)<1e-6,"hole repair must not extend beyond the outer square");
+        require(HoleFill.fillInterior(filled).length==filled.length,"hole repair is idempotent");
+    }
     public static void main(String[] args) {
-        optics();extrinsics();persistentPlane();foreground();coverage();incremental();planarRescan();texture();meshUnify();coverageQuality();protectedMesh();internalHole();textureCompletion();detailAndSpikes();
+        optics();extrinsics();persistentPlane();foreground();coverage();incremental();planarRescan();texture();meshUnify();coverageQuality();protectedMesh();internalHole();textureCompletion();detailAndSpikes();waveRegression();branchedHoles();
         System.out.println("Surface regression checks passed");
     }
 }

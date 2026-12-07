@@ -128,6 +128,10 @@ public final class MainActivity extends Activity {
         final FloatBuffer vertices, coverageValues;
         final float[] correction,data,baseData,baseCoverage,referenceMesh,referencePoints,referenceNormals,coverageArray;
         volatile PhotoMesh.Baked photo;
+        private static float[] repairPreview(float[] mesh,PlaneMap.View[] planes){
+            float[] smooth=PlaneMap.constrain(MeshPolish.smooth(mesh,3),planes);
+            return PlaneMap.constrain(MeshPolish.smooth(MeshUnify.repair(smooth),2),planes);
+        }
         MeshData(int scan, ScanMap.Snapshot s, boolean finalQuality, boolean fastScan,MeshData previous,
                 java.util.function.UnaryOperator<float[]> assist) {
             this.scan = scan;
@@ -141,8 +145,19 @@ public final class MainActivity extends Activity {
                 && !SurfaceRefinement.hasExpansion(previous.referencePoints,previous.referenceNormals,s);
             float[] polished,coverageFloor=null;
             if(refine) {
-                polished=SurfaceRefinement.refine(previous.baseData,previous.referenceMesh,s);
-                referenceMesh=previous.referenceMesh;
+                float[] moved=SurfaceRefinement.refine(previous.baseData,previous.referenceMesh,s);
+                moved=PlaneMap.constrain(MeshPolish.smooth(moved,0),s.planes);
+                float[] patched=HoleFill.fillInterior(moved);
+                if(patched.length!=moved.length){
+                    // Local topology repair extends the old surface; it never
+                    // replaces the surviving faces or discards their confidence.
+                    polished=patched;
+                    referenceMesh=patched;
+                    coverageFloor=SurfaceRefinement.preserveExpansion(patched,moved,previous.baseCoverage).coverage;
+                }else{
+                    polished=moved;
+                    referenceMesh=previous.referenceMesh;
+                }
                 referencePoints=previous.referencePoints;
                 referenceNormals=previous.referenceNormals;
             } else {
@@ -160,21 +175,21 @@ public final class MainActivity extends Activity {
                     StableMesh.Result retained=StableMesh.preserve(polished,old,previous.baseCoverage);
                     polished=StableMesh.removeOverlap(retained.mesh);
                     if(!finalQuality){
-                        polished=PlaneMap.constrain(MeshPolish.smooth(MeshUnify.repair(polished),3),s.planes);
+                        polished=repairPreview(polished,s.planes);
                         coverageFloor=SurfaceRefinement.preserveExpansion(polished,old,previous.baseCoverage).coverage;
                     }
                 } else if(!finalQuality){
-                    polished=PlaneMap.constrain(MeshPolish.smooth(MeshUnify.repair(polished),3),s.planes);
+                    polished=repairPreview(polished,s.planes);
                 }
                 referenceMesh=polished;
                 referencePoints=java.util.Arrays.copyOf(s.xyz,s.confirmed*3);
                 referenceNormals=java.util.Arrays.copyOf(s.normals,s.confirmed*3);
             }
-            if(refine) polished=PlaneMap.constrain(MeshPolish.smooth(polished,0),s.planes);
             if(finalQuality){
                 polished=MeshUnify.repair(StableMesh.removeOverlap(polished));
                 polished=HoleFill.fillInterior(StableMesh.removeOverlap(polished));
                 polished=PlaneMap.constrain(MeshPolish.smooth(polished,10),s.planes);
+                polished=PlaneMap.constrain(MeshPolish.smooth(HoleFill.fillInterior(polished),3),s.planes);
             }
             float[] finished=assist==null?polished:PlaneMap.constrain(assist.apply(polished),s.planes);
             baseData=finalQuality?PlaneMap.constrain(MeshPolish.smooth(HoleFill.fillInterior(StableMesh.removeOverlap(finished)),3),s.planes):finished;
@@ -184,7 +199,7 @@ public final class MainActivity extends Activity {
             if(coverageFloor!=null&&coverageFloor.length==baseCoverage.length)
                 for(int i=0;i<baseCoverage.length;i++)baseCoverage[i]=Math.max(baseCoverage[i],coverageFloor[i]);
             MeshDetail.Result detail=MeshDetail.apply(baseData,baseCoverage,s);
-            data=PlaneMap.constrain(detail.mesh,s.planes);
+            data=detail.mesh==baseData?baseData:PlaneMap.constrain(MeshPolish.smooth(detail.mesh,2),s.planes);
             coverageArray=finalQuality?null:detail.coverage;
             count = data.length / SurfaceMesh.STRIDE;
             area = SurfaceMesh.area(data);
