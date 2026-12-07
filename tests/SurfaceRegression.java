@@ -36,7 +36,7 @@ public final class SurfaceRegression {
         CoverageMap map=new CoverageMap();
         float[] n={0,0,1},camera={0,0,.4f},p={0,0,0};
         map.record(new float[]{.040f,0,0},n,camera,1,0,0);
-        for(int i=0;i<5;i++) map.record(p,n,camera,1_000_000_000L*(i+1),.15f*i,0);
+        for(int i=0;i<12;i++) map.record(p,n,new float[]{i*.05f,0,.4f},1_000_000_000L*(i+1),.05f*i,0);
         require(map.confidence(new float[]{.026f,0,0},n)>=.95f,"covered surface must not become red beside a new patch");
         require(map.confidence(new float[]{0,0,.030f},n)<.95f,"coverage must not cross a depth step");
         float[] mesh={0,0,0,1, .010f,0,0,1, 0,.010f,0,1,
@@ -63,7 +63,7 @@ public final class SurfaceRegression {
                       -.02f,-.02f,0,1,.02f,.02f,0,1,-.02f,.02f,0,1};
         float[] result=SurfaceRefinement.refine(mesh,mesh,current);
         require(result.length==mesh.length,"topology must be unchanged");
-        require(result[2]>0 && result[2]<=.00151f,"bounded correction toward measurements");
+        require(result[2]>0 && result[2]<=.00201f,"bounded correction toward measurements");
         require(Math.abs(result[2]-result[14])<1e-6f,"shared vertex remains welded");
         float[] newPoints=java.util.Arrays.copyOf(points,points.length+18);
         float[] newNormals=java.util.Arrays.copyOf(normals,normals.length+18);
@@ -79,9 +79,9 @@ public final class SurfaceRegression {
         require(transfer.mesh[2]<.002f && transfer.coverage[0]>=.95f,"expansion must preserve established geometry and coverage");
         CoverageMap coverage=new CoverageMap();
         float[] p={0,0,0},n={0,0,1};
-        for(int i=0;i<3;i++) coverage.record(p,n,new float[]{i*.03f,0,.4f},1L+i*300_000_000L,i*.03f,.008f);
-        require(coverage.confidence(p,n)>=.95f,"three distinct observations suffice");
-        coverage.record(p,n,new float[]{.08f,0,.4f},1_200_000_001L,.08f,.021f);
+        for(int i=0;i<12;i++) coverage.record(p,n,new float[]{i*.05f,0,.4f},1L+i*500_000_000L,i*.05f,.008f);
+        require(coverage.confidence(p,n)>=.95f,"five independent stable passes suffice");
+        coverage.record(p,n,new float[]{.8f,0,.4f},7_000_000_001L,.8f,.021f);
         require(coverage.confidence(p,n)>=.95f,"green must not regress");
     }
     private static void planarRescan() {
@@ -187,8 +187,45 @@ public final class SurfaceRegression {
         }
         scan.clear();require(scan.snapshot().planes.length==0,"new scan clears the plane map");
     }
+    private static void meshUnify() {
+        // Two coplanar pieces separated by a 12 mm measured seam.
+        float[] mesh={
+            -.06f,-.04f,-.4f,1, 0,-.04f,-.4f,1, 0,.04f,-.4f,1,
+            -.06f,-.04f,-.4f,1,0,.04f,-.4f,1,-.06f,.04f,-.4f,1,
+            .012f,-.04f,-.4f,1,.072f,-.04f,-.4f,1,.072f,.04f,-.4f,1,
+            .012f,-.04f,-.4f,1,.072f,.04f,-.4f,1,.012f,.04f,-.4f,1
+        };
+        float[] united=MeshUnify.repair(mesh);
+        MeshPolish.Topology t=new MeshPolish.Topology(united);
+        require(united.length>mesh.length,"parallel boundaries must be stitched");
+        java.util.HashSet<Integer> seen=new java.util.HashSet<>();
+        java.util.ArrayDeque<Integer> queue=new java.util.ArrayDeque<>();
+        queue.add(0);seen.add(0);
+        while(!queue.isEmpty())for(int j:t.vertices.get(queue.remove()).adjacent)if(seen.add(j))queue.add(j);
+        require(seen.size()==t.vertices.size(),"stitched patches share real vertices");
+        try {
+            java.io.StringWriter writer=new java.io.StringWriter();MeshExport.obj(writer,united);
+            int vertices=0;
+            for(String line:writer.toString().split("\n"))if(line.startsWith("v "))vertices++;
+            require(vertices==t.vertices.size(),"OBJ must share geometry indices");
+        } catch(java.io.IOException e){throw new AssertionError(e);}
+    }
+    private static void coverageQuality(){
+        CoverageMap bad=new CoverageMap(),good=new CoverageMap(),stationary=new CoverageMap();
+        float[] p={0,0,0},n={0,0,1};
+        for(int i=0;i<16;i++){
+            long time=1+i*500_000_000L;
+            float[] camera={i*.05f,0,.4f};
+            bad.record(p,n,camera,time,.05f*i,.018f);
+            good.record(p,n,camera,time,.05f*i,.005f);
+            stationary.record(p,n,new float[]{0,0,.4f},time,0,.005f);
+        }
+        require(bad.confidence(p,n)<.95f,"noisy repeated measurements do not certify geometry");
+        require(stationary.confidence(p,n)<.95f,"stationary repeated frames do not certify geometry");
+        require(good.confidence(p,n)>=.95f,"stable independent observations certify geometry");
+    }
     public static void main(String[] args) {
-        optics();extrinsics();persistentPlane();foreground();coverage();incremental();planarRescan();texture();
+        optics();extrinsics();persistentPlane();foreground();coverage();incremental();planarRescan();texture();meshUnify();coverageQuality();
         System.out.println("Surface regression checks passed");
     }
 }

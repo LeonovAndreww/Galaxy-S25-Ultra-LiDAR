@@ -45,7 +45,7 @@ final class ScanMap {
             if(plane==null) {
             float r = dot(sub(a, p), n);
             w *= Math.min(1, .010f / Math.max(.0001f, Math.abs(r)));
-            float alpha = w / (Math.min(weight,confirmed ? 12f : 5f) + w);
+            float alpha=w/(Math.min(weight,confirmed?9f:5f)+w);
             r = clamp(r, -.018f,.018f);
             float normalAlpha=confirmed ? alpha*.30f : alpha;
             for (int j = 0; j < 3; j++) {
@@ -603,7 +603,7 @@ final class ScanMap {
                 old.merge(p,n,serial,f.timeNs,w,fastReliable && !quality.tentative[i]);
                 if (!alreadyConfirmed && old.confirmed) confirmedCount++;
                 move(old, previousBucket);
-                if(old.confirmed) coverage.record(old.p,old.n,camera,f.timeNs,travel,residual);
+                if(old.confirmed&&!quality.tentative[i]) coverage.record(old.p,old.n,camera,f.timeNs,travel,residual);
                 merged++;
                 accepted++;
             }

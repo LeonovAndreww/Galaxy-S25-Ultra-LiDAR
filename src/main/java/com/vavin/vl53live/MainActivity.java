@@ -164,6 +164,7 @@ public final class MainActivity extends Activity {
                 referenceNormals=java.util.Arrays.copyOf(s.normals,s.confirmed*3);
             }
             if(refine) polished=PlaneMap.constrain(polished,s.planes);
+            if(finalQuality) polished=PlaneMap.constrain(MeshPolish.smooth(MeshUnify.repair(polished),6),s.planes);
             data=assist==null?polished:PlaneMap.constrain(assist.apply(polished),s.planes);
             count = data.length / SurfaceMesh.STRIDE;
             area = SurfaceMesh.area(data);
@@ -362,7 +363,7 @@ public final class MainActivity extends Activity {
         LinearLayout actions = new LinearLayout(this);
         actions.setGravity(Gravity.CENTER_VERTICAL);
         // только легенда качества: счётчики и лишние кнопки здесь ни к чему.
-        qualityLegend = label("●    ●    ●     3 наблюдения - участок готов", 11, 0xffdddddd);
+        qualityLegend = label("●   ●   ●   ●   ●    5 проверенных наблюдений", 11, 0xffdddddd);
         android.text.SpannableString dots = new android.text.SpannableString(qualityLegend.getText());
         int[] colors = {
             0xfff04437, 0xffff8c26, 0xffffca22, 0xffa4dc35, 0xff29df62
@@ -525,7 +526,7 @@ public final class MainActivity extends Activity {
             return;
         }
         String message = state.patches == 0 ? "Нет подтверждённых измерений. Продолжить сканирование?": "Подтверждено "
-            + state.percentage() + "% участков. Зелёный цвет означает 3 согласованных наблюдения с разных положений. "
+            + state.percentage() + "% участков. Зелёный цвет означает 5 независимых согласованных наблюдений с проверкой остаточной ошибки. "
             + "Повторно проведи телефоном над красными и жёлтыми областями, меняя направление или ракурс. "
             + "Рекомендуется не менее 80% зелёной поверхности. Завершить сейчас?";
         new android.app.AlertDialog.Builder(this).setTitle("Недостаточно данных").setMessage(message).setNegativeButton("Продолжить",(d, w) -> {

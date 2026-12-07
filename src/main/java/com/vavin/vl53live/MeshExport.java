@@ -7,7 +7,8 @@ import java.io.*;
 final class MeshExport {
     static void obj(Writer out, float[] mesh) throws IOException {
         out.write("# S25 Ultra LiDAR\n# units: metres\n");
-        for (int i = 0; i < mesh.length; i += 4) out.write("v " + mesh[i] + " " + mesh[i + 1] + " " + mesh[i + 2] + "\n");
-        for (int i = 0; i < mesh.length / 4; i += 3) out.write("f " + (i + 1) + " " + (i + 2) + " " + (i + 3) + "\n");
+        MeshPolish.Topology t=new MeshPolish.Topology(mesh);
+        for(MeshPolish.Vertex v:t.vertices)out.write("v "+v.p[0]+" "+v.p[1]+" "+v.p[2]+"\n");
+        for(int i=0;i<t.index.length;i+=3)out.write("f "+(t.index[i]+1)+" "+(t.index[i+1]+1)+" "+(t.index[i+2]+1)+"\n");
     }
 }

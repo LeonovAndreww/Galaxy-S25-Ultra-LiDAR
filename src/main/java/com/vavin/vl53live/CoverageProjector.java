@@ -51,7 +51,7 @@ final class CoverageProjector {
                     float tangent=Math.max(0,d2-h*h);
                     float score=tangent+4*h*h;
                     bestAny=Math.min(bestAny,score);
-                    if(confidence[idx]>=.95f && tangent<=.050f*.050f && Math.abs(h)<=.019f)
+                    if(confidence[idx]>=.95f && tangent<=.032f*.032f && Math.abs(h)<=.014f)
                         bestGreen=Math.min(bestGreen,score);
                     for(int t=0;t<3;t++) if(score<nearest[t]) {
                         for(int q=2;q>t;q--) {nearest[q]=nearest[q-1];grades[q]=grades[q-1];}
@@ -65,7 +65,7 @@ final class CoverageProjector {
             }
             // Stable, compatible physical support wins over a nearby fresh measurement,
             // but never across a depth discontinuity.
-            values[i]=bestGreen<Float.POSITIVE_INFINITY && bestGreen<=bestAny+.0020f?1:
+            values[i]=bestGreen<Float.POSITIVE_INFINITY && bestGreen<=bestAny+.0006f?1:
                 weights>0?ScanMap.clamp(sum/weights,0,1):0;
         }
         // Remove isolated red speckles inside a measured, continuous green neighbourhood.
@@ -82,7 +82,7 @@ final class CoverageProjector {
                 if(values[j]>=.95f) green++;
             }
             // Interpolate within an observed patch, without counting an additional scan pass.
-            if(green>=3 && green==compatible) stableValues[i]=1f;
+            if(values[i]>=.60f && green>=3 && green==compatible) stableValues[i]=Math.max(values[i],.8f);
         }
         values=stableValues;
         float[] result=new float[topology.index.length];

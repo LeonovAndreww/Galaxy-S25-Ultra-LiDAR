@@ -8,7 +8,7 @@ import java.util.HashMap;
 final class SurfaceRefinement {
     private static final float CELL=.04f;
     private static final float SEARCH=.055f;
-    private static final float MAX_STEP=.0015f, MAX_TOTAL=.008f;
+    private static final float MAX_STEP=.002f, MAX_TOTAL=.012f;
     private static final int MAX_SAMPLES=32;
 
     private static final class Index {
@@ -46,8 +46,6 @@ final class SurfaceRefinement {
         if(oldPoints.length<36 || now.confirmed<12) return true;
         int previous=oldPoints.length/3;
         if(now.confirmed<=previous) return false;
-        // A meaningful increase in physical support may also close an existing hole.
-        if(now.confirmed-previous>=Math.max(24,previous/5)) return true;
         Index old=new Index(oldPoints,oldNormals,oldPoints.length/3);
         int missing=0;
         for(int i=0;i<now.confirmed;i++) {
@@ -55,7 +53,7 @@ final class SurfaceRefinement {
             int k=i*3;
             float[] p={now.xyz[k],now.xyz[k+1],now.xyz[k+2]};
             float[] n={now.normals[k],now.normals[k+1],now.normals[k+2]};
-            if(!old.contains(p,n) && ++missing>=6) return true;
+            if(!old.contains(p,n) && ++missing>=Math.max(6,Math.min(20,previous/20))) return true;
         }
         return false;
     }
@@ -199,7 +197,7 @@ final class SurfaceRefinement {
         for(int i=0;i<n;i++) {
             MeshPolish.Vertex v=topology.vertices.get(i);
             if(!Float.isFinite(raw[i])) {next[i]=v.p;continue;}
-            float move=ScanMap.clamp(raw[i]*.22f,-MAX_STEP,MAX_STEP);
+            float move=ScanMap.clamp(raw[i]*.30f,-MAX_STEP,MAX_STEP);
             float[] candidate=ScanMap.sum(v.p,SeamJoin.scale(v.n,move));
             float[] shift=ScanMap.sub(candidate,base[i]);
             float length=ScanMap.norm(shift);
