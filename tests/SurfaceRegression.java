@@ -361,8 +361,32 @@ public final class SurfaceRegression {
         float[] interior={.015f,.015f,-.4f,1,.045f,.015f,-.4f,1,.015f,.045f,-.4f,1};
         require(java.util.Arrays.equals(EdgeRefinement.clip(interior,null,map.snapshot()).mesh,interior),"interior remains untouched");
     }
+    private static void neuralFusion(){
+        require(NeuralFusion.budget(.015,new float[]{0,0,0,.1f,.1f,0},96)<NeuralFusion.budget(.45,new float[]{0,0,0,.8f,.6f,0},96),"large scene gets more views");
+        require(NeuralFusion.budget(5,new float[]{0,0,0,3,2,1},200)==96,"bounded frame archive");
+        require(NeuralFusion.budget(2,new float[]{0,0,0,1,1,1},7)==7,"never use unavailable photos");
+        int[] rgb=new int[PhotoMesh.W*PhotoMesh.H];
+        java.util.ArrayList<NeuralFusion.Vote> votes=new java.util.ArrayList<>();
+        java.util.ArrayList<PhotoMesh.Frame> images=new java.util.ArrayList<>();
+        for(int i=0;i<5;i++){
+            PhotoMesh.Frame fr=new PhotoMesh.Frame(i,new float[]{i*.03f,0,0},new float[]{0,0,0,1},350,350,255.5f,191.5f,rgb);
+            images.add(fr);votes.add(new NeuralFusion.Vote(fr,i==4?.05f:.010f,.1f));
+            float[] world=fr.unproject(123,234,.4f),proj=new float[3];
+            require(fr.project(world[0],world[1],world[2],proj)&&Math.abs(proj[0]-123)<.001f&&Math.abs(proj[1]-234)<.001f,"unprojection round trip");
+        }
+        require(Math.abs(NeuralFusion.consensus(votes,.012f,.022f)-.010f)<.001f,"reject inconsistent prediction");
+        votes.clear();for(int i=0;i<5;i++)votes.add(new NeuralFusion.Vote(images.get(0),.01f,.1f));
+        require(Float.isNaN(NeuralFusion.consensus(votes,.012f,.022f)),"same pose is not independent");
+        require(PhotoMesh.select(images,3).size()==3,"bounded texture keyframes");
+        float[] d=new float[NeuralFusion.W*NeuralFusion.H],q=d.clone(),z=new float[256*192];
+        java.util.Arrays.fill(d,.4f);java.util.Arrays.fill(q,.2f);java.util.Arrays.fill(z,.4f);
+        NeuralFusion.View view=new NeuralFusion.View(images.get(0),d,q,z);float[] sample=new float[2];
+        require(view.sample(100,100,sample)&&Math.abs(sample[0]-.4f)<1e-6,"metric map sampling");
+        for(int i=0;i<d.length;i++)if(i%NeuralFusion.W>=64)d[i]=.6f;
+        require(!view.sample(255.5f,100,sample),"do not interpolate across depth edges");
+    }
     public static void main(String[] args) {
-        optics();extrinsics();persistentPlane();foreground();coverage();incremental();planarRescan();texture();meshUnify();coverageQuality();protectedMesh();internalHole();textureCompletion();detailAndSpikes();waveRegression();branchedHoles();retopology();edgeRefinement();
+        optics();extrinsics();persistentPlane();foreground();coverage();incremental();planarRescan();texture();meshUnify();coverageQuality();protectedMesh();internalHole();textureCompletion();detailAndSpikes();waveRegression();branchedHoles();retopology();edgeRefinement();neuralFusion();
         System.out.println("Surface regression checks passed");
     }
 }

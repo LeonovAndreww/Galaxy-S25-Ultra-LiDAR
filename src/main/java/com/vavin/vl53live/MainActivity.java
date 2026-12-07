@@ -165,9 +165,10 @@ public final class MainActivity extends Activity {
                     progress.accept(23,"Уточнение глубины нейросетью");
                     raw=PlaneMap.constrain(assist.apply(raw),s.planes);
                 }
-                progress.accept(32,"Объёмная ретопология");
+                int retopoStart=assist==null?32:52;
+                progress.accept(retopoStart,"Объёмная ретопология");
                 raw=EdgeRefinement.clip(raw,null,s.planes).mesh;
-                data=FinalRetopology.build(raw,value->progress.accept(32+value*38/100,"Объёмная ретопология"));
+                data=FinalRetopology.build(raw,value->progress.accept(retopoStart+value*(70-retopoStart)/100,"Объёмная ретопология"));
                 if(data.length==0)throw new IllegalStateException("Не удалось построить поверхность");
                 baseData=data;referenceMesh=data;referencePoints=s.xyz;referenceNormals=s.normals;
                 baseCoverage=new float[data.length/4];coverageArray=null;coverageValues=null;
@@ -310,7 +311,7 @@ public final class MainActivity extends Activity {
             if (scanComplete && old != null && old.scan == id && old.finalQuality && old.count > 0 && photoAttempt != old
                 && !meshBusy.get() && photoBusy.compareAndSet(false, true)) {
                 photoAttempt = old;
-                ArrayList<PhotoMesh.Frame> images = photos.snapshot();
+                ArrayList<PhotoMesh.Frame> images=PhotoMesh.select(photos.snapshot(),PhotoMesh.MAX);
                 meshWorker.execute(() -> {
                     try {
                         if (!images.isEmpty()) {
@@ -362,6 +363,7 @@ public final class MainActivity extends Activity {
     @Override public void onCreate(Bundle b) {
         super.onCreate(b);
         neuralAssist = getIntent().getBooleanExtra(EXTRA_NEURAL_ASSIST, false);
+        photos.setNeural(neuralAssist);
         ZoneGeometry.setLegacy(getIntent().getBooleanExtra(EXTRA_LEGACY_TOF,false));
         map.setExtrinsics(new SensorExtrinsics(CalibrationSettings.load(this)));
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -484,20 +486,17 @@ public final class MainActivity extends Activity {
     private float[] assistMesh(int id, float[] mesh, ScanMap.Snapshot snap) {
         if (id != scanId || Thread.currentThread().isInterrupted()) return mesh;
         ArrayList<PhotoMesh.Frame> images = photos.snapshot();
-        if (mesh.length == 0 || images.size() < 2) {
+        if (mesh.length == 0 || images.size() < 3) {
             neuralState = "Нейросеть: недостаточно данных, сохранён LiDAR";
             return mesh;
         }
         try {
             NeuralDepthAssist.Result result = NeuralDepthAssist.refine(getApplicationContext(), mesh, snap.xyz, snap.coverage,
                 images, (done, total) -> {
-                    if (id == scanId) {neuralState="Нейросеть: "+done+"/"+total;progress(id,23+8*done/Math.max(1,total),"Уточнение глубины нейросетью");}
+                    if (id == scanId) {neuralState="Нейросеть: "+(100*done/Math.max(1,total))+"%";progress(id,23+28*done/Math.max(1,total),"Уточнение глубины нейросетью");}
                 });
             if (id != scanId || Thread.currentThread().isInterrupted()) return mesh;
-            neuralState = result.changed > 0 ? "Нейросеть: уточнено вершин " + result.changed
-                : result.calibrated == 0 ? "Нейросеть: нет согласованных карт глубины"
-                : result.candidates == 0 ? "Нейросеть: поверхность без существенных поправок"
-                : "Нейросеть: поправки отклонены локальной проверкой";
+            neuralState="ИИ: карты "+result.calibrated+"/"+result.views+" • вершины "+result.changed+" • край "+result.contour+" • новые грани "+result.added;
             return result.mesh;
         } catch (Exception | LinkageError e) {
             Log.w(TAG, "Neural assistance unavailable; retaining LiDAR mesh", e);

@@ -25,6 +25,7 @@ final class PhotoMesh {
             this.rgb = rgb;
             this.sharpness=sharpness(rgb);
         }
+        float[] unproject(float x,float y,float depth){return ScanMap.transform(new float[]{(x-cx)*depth/fx,-(y-cy)*depth/fy,-depth},t,q);}
         boolean project(float x,float y,float z,float[] out) {
             return projectUnclipped(x,y,z,out) && out[0]>=0 && out[0]<W-1 && out[1]>=0 && out[1]<H-1;
         }
@@ -41,6 +42,9 @@ final class PhotoMesh {
         }
     }
     private final ArrayList<Frame> frames = new ArrayList<> ();
+    private int capacity=MAX;
+    private float[][] spacing;
+    synchronized void setNeural(boolean enabled){capacity=enabled?NeuralFusion.MAX_VIEWS:MAX;spacing=enabled?new float[capacity][capacity]:null;}
     synchronized void clear() {
         frames.clear();
     }
@@ -55,7 +59,28 @@ final class PhotoMesh {
         return true;
     }
     synchronized void add(Frame f) {
-        if (frames.size() >= MAX) {
+        if(spacing!=null){
+            // Distances between old poses are cached, so a larger archive
+            // doesn't multiply quaternion calculations in the capture thread.
+            int n=frames.size();
+            float[] distance=new float[n];
+            for(int i=0;i<n;i++)distance[i]=poseDistance(f,frames.get(i));
+            if(n>=capacity){
+                int drop=0;float best=Float.POSITIVE_INFINITY;
+                for(int i=0;i<n;i++){
+                    float closest=distance[i];
+                    for(int j=0;j<n;j++)if(i!=j)closest=Math.min(closest,spacing[i][j]);
+                    if(closest<best||(closest==best&&frames.get(i).sharpness<frames.get(drop).sharpness)){best=closest;drop=i;}
+                }
+                frames.remove(drop);
+                for(int i=0;i<n-1;i++)for(int j=0;j<n-1;j++)spacing[i][j]=spacing[i<drop?i:i+1][j<drop?j:j+1];
+                for(int i=drop;i<n-1;i++)distance[i]=distance[i+1];
+                n--;
+            }
+            for(int i=0;i<n;i++)spacing[i][n]=spacing[n][i]=distance[i];
+            spacing[n][n]=0;frames.add(f);return;
+        }
+        if (frames.size() >= capacity) {
             int drop = 0;
             float best = Float.MAX_VALUE;
             for (int i = 0; i < frames.size(); i++) {
@@ -77,6 +102,26 @@ final class PhotoMesh {
     synchronized ArrayList<Frame> snapshot() {
         return new ArrayList<> (frames);
     }
+    static float poseDistance(Frame a,Frame b){return ScanMap.distance(a.t,b.t)+.005f*PoseGate.angle(a.q,b.q);}
+    static ArrayList<Frame> select(List<Frame> source,int count){
+        if(source.size()<=count)return new ArrayList<>(source);
+        ArrayList<Frame> out=new ArrayList<>();if(count<=0)return out;
+        int n=source.size();boolean[] used=new boolean[n];float[] closest=new float[n];Arrays.fill(closest,Float.POSITIVE_INFINITY);
+        float maxSharp=1;int best=0;
+        for(int i=0;i<n;i++)if(source.get(i).sharpness>maxSharp){maxSharp=source.get(i).sharpness;best=i;}
+        while(out.size()<count){
+            Frame a=source.get(best);used[best]=true;out.add(a);
+            float score=-1;int next=-1;
+            for(int i=0;i<n;i++)if(!used[i]){
+                Frame b=source.get(i);
+                closest[i]=Math.min(closest[i],ScanMap.distance(a.t,b.t)+.005f*PoseGate.angle(a.q,b.q));
+                float value=closest[i]*(.85f+.15f*b.sharpness/maxSharp);
+                if(value>score){score=value;next=i;}
+            }
+            if(next<0)break;best=next;
+        }
+        out.sort(Comparator.comparingLong(a->a.ts));return out;
+    }
     static final class Baked {
         final float[] uv;
         final int[] pixels;
@@ -92,6 +137,7 @@ final class PhotoMesh {
         int iy=Math.max(0,Math.min(ZH-1,(int)((y+.5f)*ZH/H)));
         return iy*ZW+ix;
     }
+    static float depthAt(float[] z,float x,float y){return z[zi(x,y)];}
     private static int luminance(int c) {
         return (77*((c>>16)&255)+150*((c>>8)&255)+29*(c&255))>>8;
     }
