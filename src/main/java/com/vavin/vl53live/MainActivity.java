@@ -103,6 +103,16 @@ public final class MainActivity extends Activity {
     private Button viewButton;
     private volatile boolean reviewing;
     private volatile boolean scanComplete;
+    private volatile int processingPercent;
+    private volatile String processingStage="";
+    private volatile boolean processingFailed;
+    private LinearLayout processingPanel;
+    private ProgressBar processingBar;
+    private TextView processingLabel;
+    private void progress(int id,int percent,String stage){
+        if(scanId!=id)return;
+        processingStage=stage;processingPercent=Math.max(processingPercent,percent);
+    }
     private final ThreadPoolExecutor fusion = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<> (3),
         r -> new Thread(r, "surface-fusion"));
     private final ExecutorService meshWorker = Executors.newSingleThreadExecutor(r -> new Thread(r, "surface-render-build"));
@@ -133,14 +143,40 @@ public final class MainActivity extends Activity {
             return PlaneMap.constrain(MeshPolish.smooth(MeshUnify.repair(smooth),2),planes);
         }
         MeshData(int scan, ScanMap.Snapshot s, boolean finalQuality, boolean fastScan,MeshData previous,
-                java.util.function.UnaryOperator<float[]> assist) {
+                java.util.function.UnaryOperator<float[]> assist,java.util.function.BiConsumer<Integer,String> progress) {
             this.scan = scan;
             frames = s.frames;
             confirmed=s.confirmed;planeEpoch=s.planeEpoch;
             this.finalQuality = finalQuality;
             this.rapid = fastScan;
             correction = s.bias;
-            boolean refine=!finalQuality && previous!=null && previous.scan==scan && !previous.finalQuality
+            if(finalQuality){
+                progress.accept(5,"Подготовка измерений");
+                float[] raw=SurfaceMesh.build(s.xyz,s.normals,SurfaceMesh.STEP);
+                if(previous!=null&&previous.scan==scan&&previous.baseData.length>0){
+                    if(raw.length==0||SurfaceMesh.area(raw)<SurfaceMesh.area(previous.baseData)*.70)raw=previous.baseData;
+                    else raw=StableMesh.preserve(raw,previous.baseData,previous.baseCoverage).mesh;
+                }
+                if(raw.length==0)throw new IllegalStateException("Недостаточно измерений для построения модели");
+                progress.accept(12,"Сглаживание и заполнение отверстий");
+                raw=PlaneMap.constrain(MeshPolish.smooth(MeshUnify.repair(StableMesh.removeOverlap(raw)),10),s.planes);
+                raw=HoleFill.fillInterior(raw);
+                if(assist!=null){
+                    progress.accept(23,"Уточнение глубины нейросетью");
+                    raw=PlaneMap.constrain(assist.apply(raw),s.planes);
+                }
+                progress.accept(32,"Объёмная ретопология");
+                data=FinalRetopology.build(raw,value->progress.accept(32+value*38/100,"Объёмная ретопология"));
+                if(data.length==0)throw new IllegalStateException("Не удалось построить поверхность");
+                baseData=data;referenceMesh=data;referencePoints=s.xyz;referenceNormals=s.normals;
+                baseCoverage=new float[data.length/4];coverageArray=null;coverageValues=null;
+                count=data.length/SurfaceMesh.STRIDE;area=SurfaceMesh.area(data);
+                vertices=ByteBuffer.allocateDirect(Math.max(4,data.length*4)).order(ByteOrder.nativeOrder()).asFloatBuffer();
+                vertices.put(data).flip();
+                progress.accept(72,"Геометрия готова");
+                return;
+            }
+            boolean refine=previous!=null && previous.scan==scan && !previous.finalQuality
                 && previous.count>0 && previous.rapid==fastScan && previous.planeEpoch==planeEpoch && previous.referencePoints.length>=36
                 && !SurfaceRefinement.hasExpansion(previous.referencePoints,previous.referenceNormals,s);
             float[] polished,coverageFloor=null;
@@ -161,12 +197,12 @@ public final class MainActivity extends Activity {
                 referencePoints=previous.referencePoints;
                 referenceNormals=previous.referenceNormals;
             } else {
-                float step=finalQuality || !fastScan ? SurfaceMesh.STEP:MeshUpdatePolicy.previewStep(s.xyz.length/3);
+                float step=!fastScan?SurfaceMesh.STEP:MeshUpdatePolicy.previewStep(s.xyz.length/3);
                 // After bootstrap, triangulate only confirmed measurements. Pending samples
                 // cannot insert a second, red layer into an established surface.
                 int points=s.confirmed>=12?s.confirmed:s.xyz.length/3;
                 float[] xyz=java.util.Arrays.copyOf(s.xyz,points*3),normals=java.util.Arrays.copyOf(s.normals,points*3);
-                polished=MeshPolish.smooth(SurfaceMesh.build(xyz,normals,step),finalQuality?12:8);
+                polished=MeshPolish.smooth(SurfaceMesh.build(xyz,normals,step),8);
                 polished=PlaneMap.constrain(polished,s.planes);
                 if(previous!=null && previous.scan==scan && !previous.finalQuality
                     && previous.referencePoints.length>=36 && previous.count>0) {
@@ -185,14 +221,7 @@ public final class MainActivity extends Activity {
                 referencePoints=java.util.Arrays.copyOf(s.xyz,s.confirmed*3);
                 referenceNormals=java.util.Arrays.copyOf(s.normals,s.confirmed*3);
             }
-            if(finalQuality){
-                polished=MeshUnify.repair(StableMesh.removeOverlap(polished));
-                polished=HoleFill.fillInterior(StableMesh.removeOverlap(polished));
-                polished=PlaneMap.constrain(MeshPolish.smooth(polished,10),s.planes);
-                polished=PlaneMap.constrain(MeshPolish.smooth(HoleFill.fillInterior(polished),3),s.planes);
-            }
-            float[] finished=assist==null?polished:PlaneMap.constrain(assist.apply(polished),s.planes);
-            baseData=finalQuality?PlaneMap.constrain(MeshPolish.smooth(HoleFill.fillInterior(StableMesh.removeOverlap(finished)),3),s.planes):finished;
+            baseData=polished;
             baseCoverage=CoverageProjector.project(baseData,s.xyz,s.normals,s.coverage);
             if(refine&&previous.baseCoverage!=null&&previous.baseCoverage.length==baseCoverage.length)
                 for(int i=0;i<baseCoverage.length;i++)baseCoverage[i]=Math.max(baseCoverage[i],previous.baseCoverage[i]);
@@ -247,11 +276,12 @@ public final class MainActivity extends Activity {
                         builtFrames = snap.frames;
                         if (scanId != id) return;
                         MeshData made = new MeshData(id,snap,highQuality,rapid,meshData,
-                            highQuality && neuralAssist ? mesh -> assistMesh(id, mesh, snap) : null);
+                            highQuality && neuralAssist ? mesh -> assistMesh(id, mesh, snap) : null,
+                            (percent,stage)->{if(highQuality)progress(id,percent,stage);});
                         if (scanId == id) {
                             MeshData prior = meshData;
                             // красный черновик не должен попасть в итоговый просмотр или экспорт.
-                            if (highQuality && (prior == null || !prior.finalQuality)) meshData = made;
+                            if(highQuality){meshData=made;ui.post(()->{if(scanId==id&&reviewing)fitReview(made.data,4);});}
                             else if (prior!=null && prior.scan==id && prior.planeEpoch!=made.planeEpoch
                                 && SurfaceMesh.usableReplacement(prior.area*.85,made.area)) meshData=made;
                             else if (SurfaceMesh.usableReplacement(prior != null && prior.scan == id ?(highQuality ?
@@ -261,6 +291,7 @@ public final class MainActivity extends Activity {
                     }
                     catch (RuntimeException e) {
                         Log.e(TAG, "Mesh rebuild; retaining previous surface", e);
+                        if(highQuality&&scanId==id){processingFailed=true;processingStage="Ошибка обработки геометрии: "+e.getMessage();}
                     }
                     finally {
                         if (scanId == id && builtFrames >= 0) {
@@ -280,7 +311,8 @@ public final class MainActivity extends Activity {
                 meshWorker.execute(() -> {
                     try {
                         if (!images.isEmpty()) {
-                            old.photo = PhotoMesh.bake(old.data, images);
+                            progress(id,74,"Подготовка текстур");
+                            old.photo=PhotoMesh.bake(old.data,images,value->progress(id,74+value*25/100,"Наложение текстур"));
                             photoState="Текстура: "+old.photo.textured+"/"+old.photo.faces+" • по фото: "+old.photo.observed;
                             Log.i(TAG, photoState);
                         }
@@ -292,8 +324,10 @@ public final class MainActivity extends Activity {
                     catch (RuntimeException e) {
                         photoState = "Ошибка построения текстуры";
                         Log.e(TAG, "Texture bake", e);
+                        ui.post(()->{if(scanId==id&&resumed)Toast.makeText(MainActivity.this,"Текстура не построена. Геометрию можно сохранить.",Toast.LENGTH_LONG).show();});
                     }
                     finally {
+                        progress(id,100,"Модель готова");
                         photoBusy.set(false);
                     }
                 }
@@ -309,10 +343,15 @@ public final class MainActivity extends Activity {
                 afButton.setVisibility(scanComplete ? View.GONE: View.VISIBLE);
                 afButton.setEnabled(!scanning && !afSwitching);
             }
-            if (viewButton != null) viewButton.setVisibility(scanComplete ? View.VISIBLE: View.GONE);
+            if(viewButton!=null)viewButton.setVisibility(View.GONE);
+            if(processingPanel!=null){
+                processingPanel.setVisibility(scanComplete&&(processingFailed||processingPercent<100)?View.VISIBLE:View.GONE);
+                processingBar.setProgress(processingPercent);
+                processingLabel.setText(processingStage+"  "+processingPercent+"%");
+            }
             if (export != null) {
                 export.setVisibility(scanComplete ? View.VISIBLE: View.GONE);
-                export.setEnabled(scanComplete && !meshBusy.get() && !photoBusy.get());
+                export.setEnabled(scanComplete&&!processingFailed&&processingPercent>=100&&!meshBusy.get()&&!photoBusy.get()&&meshData!=null&&meshData.finalQuality);
             }
             ui.postDelayed(this, 220);
         }
@@ -415,6 +454,14 @@ public final class MainActivity extends Activity {
             neuralLabel.setGravity(Gravity.CENTER);
             footer.addView(neuralLabel, new LinearLayout.LayoutParams(-1, -2));
         }
+        processingPanel=new LinearLayout(this);
+        processingPanel.setOrientation(LinearLayout.VERTICAL);
+        processingPanel.setPadding(dp(6),dp(8),dp(6),dp(8));
+        processingLabel=label("Обработка модели",13,0xffeeeeee);processingLabel.setGravity(Gravity.CENTER);
+        processingPanel.addView(processingLabel,new LinearLayout.LayoutParams(-1,-2));
+        processingBar=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);
+        processingBar.setMax(100);processingPanel.addView(processingBar,new LinearLayout.LayoutParams(-1,dp(8)));
+        processingPanel.setVisibility(View.GONE);footer.addView(processingPanel,new LinearLayout.LayoutParams(-1,-2));
         footer.addView(actions, new LinearLayout.LayoutParams(- 1, - 2));
         start = button(actions, "Начать сканирование",() -> {
             if (scanning) requestFinishScan();
@@ -441,7 +488,7 @@ public final class MainActivity extends Activity {
         try {
             NeuralDepthAssist.Result result = NeuralDepthAssist.refine(getApplicationContext(), mesh, snap.xyz, snap.coverage,
                 images, (done, total) -> {
-                    if (id == scanId) neuralState = "Нейросеть: " + done + "/" + total;
+                    if (id == scanId) {neuralState="Нейросеть: "+done+"/"+total;progress(id,23+8*done/Math.max(1,total),"Уточнение глубины нейросетью");}
                 });
             if (id != scanId || Thread.currentThread().isInterrupted()) return mesh;
             neuralState = result.changed > 0 ? "Нейросеть: уточнено вершин " + result.changed
@@ -463,26 +510,18 @@ public final class MainActivity extends Activity {
             orbitYaw = - 30;
             orbitPitch = 35;
             orbitZoom = 1;
-            float[] p = map.snapshot().xyz;
-            if (p.length >= 3) {
-                float[] min = {
-                    p[0], p[1], p[2]
-                }, max = min.clone();
-                for (int i = 0; i < p.length; i++) {
-                    int j = i % 3;
-                    min[j] = Math.min(min[j], p[i]);
-                    max[j] = Math.max(max[j], p[i]);
-                }
-                orbitCenter = new float[] {
-                    (min[0] + max[0]) / 2,(min[1] + max[1]) / 2,(min[2] + max[2]) / 2
-                };
-                orbitSpan = Math.max(.10f, Math.max(max[0] - min[0], Math.max(max[1] - min[1], max[2] - min[2])) * .7f);
-            }
-            else {
-                orbitCenter = new float[3];
-                orbitSpan = .3f;
-            }
+            MeshData m=meshData;
+            fitReview(m!=null&&m.scan==scanId?m.data:new float[0],4);
         }
+    }
+    private void fitReview(float[] p,int stride){
+        if(p.length<3){orbitCenter=new float[3];orbitSpan=.3f;return;}
+        float[] min={p[0],p[1],p[2]},max=min.clone();
+        for(int i=0;i<p.length;i+=stride)for(int j=0;j<3;j++){
+            min[j]=Math.min(min[j],p[i+j]);max[j]=Math.max(max[j],p[i+j]);
+        }
+        orbitCenter=new float[]{(min[0]+max[0])*.5f,(min[1]+max[1])*.5f,(min[2]+max[2])*.5f};
+        orbitSpan=Math.max(.10f,Math.max(max[0]-min[0],Math.max(max[1]-min[1],max[2]-min[2]))*.7f);
     }
     private TextView label(String t, int size, int color) {
         TextView v = new TextView(this);
@@ -544,6 +583,7 @@ public final class MainActivity extends Activity {
             anchorReset = true;
             scanning = true;
             scanComplete = false;
+            processingPercent=0;processingStage="";processingFailed=false;
         }
         setReview(false);
     }
@@ -563,7 +603,11 @@ public final class MainActivity extends Activity {
         }
         if (was) {
             scanComplete = true;
-            setReview(false);
+            processingPercent=0;processingFailed=false;processingStage="Подготовка модели";
+            setReview(true);
+            processingPanel.setVisibility(View.VISIBLE);processingBar.setProgress(0);processingLabel.setText(processingStage);
+            start.setVisibility(View.GONE);afButton.setVisibility(View.GONE);qualityLegend.setVisibility(View.GONE);
+            export.setVisibility(View.VISIBLE);export.setEnabled(false);
         }
     }
     @Override protected void onResume() {
@@ -1705,7 +1749,7 @@ public final class MainActivity extends Activity {
     // экспортируем подтверждённую финальную сетку, а не оптимистичный предпросмотр.
     private void save() {
         if (scanning || !scanComplete) return;
-        if (photoBusy.get() || meshBusy.get()) {
+        if (processingFailed||processingPercent<100||photoBusy.get() || meshBusy.get()) {
             Toast.makeText(this, "Модель обрабатывается", Toast.LENGTH_SHORT).show();
             return;
         }

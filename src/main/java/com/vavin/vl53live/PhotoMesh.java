@@ -349,7 +349,8 @@ final class PhotoMesh {
             pixels[(ty+y)*AW+tx+x]=fill;
         }
     }
-    static Baked bake(float[] m,List<Frame> f) {
+    static Baked bake(float[] m,List<Frame> f){return bake(m,f,value->{});}
+    static Baked bake(float[] m,List<Frame> f,java.util.function.IntConsumer progress) {
         int nf=m.length/12;
         float[] uv=new float[nf*6];Arrays.fill(uv,-1);
         int[] pixels=new int[AW*AH];Arrays.fill(pixels,0xff909090);
@@ -361,9 +362,11 @@ final class PhotoMesh {
         average=Math.max(1,average/views);
         for(int k=0;k<views;k++){
             if(Thread.currentThread().isInterrupted())return new Baked(uv,pixels,0,nf);
+            progress.accept(2+12*k/views);
             z[k]=depthBuffer(m,f.get(k));
             focus[k]=ScanMap.clamp((f.get(k).sharpness+average)/(2*average),.80f,1.20f);
         }
+        progress.accept(16);
         float[] gain=exposure(m,f,z);
         int tile=Math.min(64,AW/(int)Math.ceil(Math.sqrt(nf)));
         if(tile<5)return new Baked(uv,pixels,0,nf);
@@ -376,7 +379,7 @@ final class PhotoMesh {
         float[][] scores=new float[nf][views];
         float[] a=new float[3],b=new float[3],c=new float[3],p=new float[3],proj=new float[3];
         for(int face=0;face<nf;face++){
-            if((face&127)==0&&Thread.currentThread().isInterrupted())return new Baked(uv,pixels,0,nf);
+            if((face&127)==0){if(Thread.currentThread().isInterrupted())return new Baked(uv,pixels,0,nf);progress.accept(20+(int)(28L*face/nf));}
             int at=face*12;
             System.arraycopy(m,at,a,0,3);System.arraycopy(m,at+4,b,0,3);System.arraycopy(m,at+8,c,0,3);
             float[] n=ScanMap.cross(ScanMap.sub(b,a),ScanMap.sub(c,a));
@@ -411,6 +414,7 @@ final class PhotoMesh {
         for(int face=0;face<nf;face++)if(labels[face]>=0)
             for(int j=0;j<3;j++)shared[topology.index[face*3+j]].add(labels[face],scores[face][labels[face]]);
         for(Blend v:shared)v.normalize();
+        progress.accept(50);
         int[] surfaceColors=vertexColors(topology,shared,f,z,gain);
         if(Thread.currentThread().isInterrupted())return new Baked(uv,pixels,0,nf,0);
         int[] ids=new int[TOP],blendIds=new int[9];
@@ -418,7 +422,7 @@ final class PhotoMesh {
         boolean[] validTile=new boolean[tile*tile];
         float[] ranked=new float[TOP],blendWeights=new float[9];
         for(int face=0;face<nf;face++){
-            if((face&127)==0&&Thread.currentThread().isInterrupted())break;
+            if((face&127)==0){if(Thread.currentThread().isInterrupted())break;progress.accept(58+(int)(41L*face/nf));}
             int primary=labels[face];
             int at=face*12;
             System.arraycopy(m,at,a,0,3);System.arraycopy(m,at+4,b,0,3);System.arraycopy(m,at+8,c,0,3);
@@ -461,6 +465,7 @@ final class PhotoMesh {
             uv[base+4]=uv[base];uv[base+5]=(ty+1.5f+span)/AH;
             textured++;
         }
+        progress.accept(100);
         return new Baked(uv,pixels,textured,nf,observed);
     }
     private static String edgeKey(float[] a,float[] b) {

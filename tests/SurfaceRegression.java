@@ -323,8 +323,24 @@ public final class SurfaceRegression {
         require(Math.abs(SurfaceMesh.area(filled)-.01)<1e-6,"hole repair must not extend beyond the outer square");
         require(HoleFill.fillInterior(filled).length==filled.length,"hole repair is idempotent");
     }
+    private static void retopology(){
+        float[] mesh=new float[8*24];int at=0;
+        for(int y=0;y<3;y++)for(int x=0;x<3;x++){
+            if(x==1&&y==1)continue;
+            int[][] tri={{0,0},{1,0},{1,1},{0,0},{1,1},{0,1}};
+            for(int[] d:tri){mesh[at++]=(x+d[0])*.012f;mesh[at++]=(y+d[1])*.012f;mesh[at++]=0;mesh[at++]=1;}
+        }
+        float[] out=FinalRetopology.build(mesh,value->{});
+        require(out.length>0,"retopology must generate a new mesh");
+        java.util.HashMap<String,Integer> edges=new java.util.HashMap<>();
+        for(int i=0;i<out.length;i+=12)for(int j=0;j<3;j++){
+            String a=SeamJoin.id(SeamJoin.v(out,i+j*4)),b=SeamJoin.id(SeamJoin.v(out,i+(j+1)%3*4));
+            String key=a.compareTo(b)<0?a+"/"+b:b+"/"+a;edges.merge(key,1,Integer::sum);
+        }
+        for(int n:edges.values())require(n==2,"volume reconstruction must produce a closed mesh");
+    }
     public static void main(String[] args) {
-        optics();extrinsics();persistentPlane();foreground();coverage();incremental();planarRescan();texture();meshUnify();coverageQuality();protectedMesh();internalHole();textureCompletion();detailAndSpikes();waveRegression();branchedHoles();
+        optics();extrinsics();persistentPlane();foreground();coverage();incremental();planarRescan();texture();meshUnify();coverageQuality();protectedMesh();internalHole();textureCompletion();detailAndSpikes();waveRegression();branchedHoles();retopology();
         System.out.println("Surface regression checks passed");
     }
 }
