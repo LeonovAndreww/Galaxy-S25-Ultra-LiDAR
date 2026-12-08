@@ -2,7 +2,7 @@
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-feature android:name="android.hardware.camera.any" android:required="true" />
     <uses-feature android:name="android.hardware.camera.ar" android:required="false" />
-    <application android:label="S25 Ultra LiDAR (c) iatethelogs" android:theme="@android:style/Theme.Material.NoActionBar" android:allowBackup="false">
+    <application android:label="S25 Ultra LiDAR (c) iatethelogs" android:theme="@android:style/Theme.Material.NoActionBar" android:allowBackup="false" android:largeHeap="true">
         <meta-data android:name="com.google.ar.core" android:value="optional" />
         <activity android:name=".MainActivity" android:exported="false" android:screenOrientation="portrait" />
         <activity android:name=".MenuActivity" android:exported="true" android:screenOrientation="portrait">

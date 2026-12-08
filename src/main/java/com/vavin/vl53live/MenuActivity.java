@@ -28,6 +28,18 @@ public final class MenuActivity extends Activity {
         prompt.setTextSize(15);
         prompt.setPadding(0, dp(8), 0, dp(24));
         root.addView(prompt);
+        Button depth = new Button(this);
+        depth.setAllCaps(false);
+        depth.setText("Глубинное сканирование (ARCore + ToF)");
+        depth.setTextColor(0xff101215);
+        depth.getBackground().mutate().setTint(0xff7fd4a0);
+        root.addView(depth, new LinearLayout.LayoutParams(-1, dp(64)));
+        TextView depthHint = new TextView(this);
+        depthHint.setText("Рекомендуется: плотная глубина ARCore, масштаб по ToF, объёмная реконструкция");
+        depthHint.setTextColor(0xff9aa0a6);
+        depthHint.setTextSize(12);
+        depthHint.setPadding(dp(4), dp(4), 0, dp(16));
+        root.addView(depthHint);
         Button normal = new Button(this);
         normal.setAllCaps(false);
         normal.setText("Обычное сканирование");
@@ -48,6 +60,13 @@ public final class MenuActivity extends Activity {
             Intent intent = new Intent(this, MainActivity.class);
             intent.putExtra(MainActivity.EXTRA_NEURAL_ASSIST, assist.isChecked());
             intent.putExtra(MainActivity.EXTRA_LEGACY_TOF,legacy.isChecked());
+            startActivity(intent);
+        });
+        depth.setOnClickListener(v -> {
+            Intent intent = new Intent(this, MainActivity.class);
+            intent.putExtra(MainActivity.EXTRA_DEPTH_FUSION, true);
+            intent.putExtra(MainActivity.EXTRA_NEURAL_ASSIST, false);
+            intent.putExtra(MainActivity.EXTRA_LEGACY_TOF, legacy.isChecked());
             startActivity(intent);
         });
         Button surface=new Button(this);

@@ -34,6 +34,26 @@ public final class MainActivity extends Activity {
     static final String EXTRA_NEURAL_ASSIST = "neural_assist";
     static final String EXTRA_LEGACY_TOF="legacy_tof";
     static final String EXTRA_SURFACE_ATLAS="surface_atlas";
+    static final String EXTRA_DEPTH_FUSION="depth_fusion";
+    // плотная глубина ARCore (160x90 на S25 Ultra) + масштаб по ToF, объёмное слияние TSDF.
+    private volatile boolean depthMode;
+    private final DepthFusion tsdf=new DepthFusion(.006f);
+    private final ExecutorService depthWorker=Executors.newSingleThreadExecutor(r->new Thread(r,"depth-fusion"));
+    private final java.util.concurrent.atomic.AtomicBoolean depthBusy=new java.util.concurrent.atomic.AtomicBoolean();
+    private static final int DEPTH_MIN_CONFIDENCE=60;
+    private static final float DENSE_WEIGHT=.3f;
+    private static final class DepthSample{
+        final short[] depth,dense;final byte[] conf;final int w,h;final float fx,fy,cx,cy;final float[] t,q;
+        DepthSample(short[] d,short[] dense,byte[] c,int w,int h,float fx,float fy,float cx,float cy,float[] t,float[] q){
+            depth=d;this.dense=dense;conf=c;this.w=w;this.h=h;this.fx=fx;this.fy=fy;this.cx=cx;this.cy=cy;this.t=t;this.q=q;
+        }
+    }
+    private final TreeMap<Long,DepthSample> depthSamples=new TreeMap<>();
+    private long lastDepthTs,lastDepthImageTs;
+    private int depthSubmitted,depthSkippedBusy,depthSameImage,calibFrames;
+    private DepthFrame lastCalibrationTof;
+    private volatile int depthPixels,depthIntegrated,depthBuiltVersion=-1;
+    private SensorExtrinsics tofExtrinsics=SensorExtrinsics.IDENTITY;
     private boolean neuralAssist,surfaceAtlasMode;
     private TextView neuralLabel;
     private volatile String neuralState = "Нейросеть: после завершения скана";
@@ -156,6 +176,24 @@ public final class MainActivity extends Activity {
         private static float[] repairPreview(float[] mesh,PlaneMap.View[] planes){
             float[] smooth=PlaneMap.constrain(MeshPolish.smooth(mesh,3),planes);
             return PlaneMap.constrain(MeshPolish.smooth(MeshUnify.repair(smooth),2),planes);
+        }
+        // готовая сетка из объёмного слияния глубины.
+        MeshData(int scan, int frames, float[] mesh, float[] coverage, boolean finalQuality) {
+            this.scan = scan;
+            this.frames = frames;
+            confirmed = planeEpoch = edgeRevision = 0;
+            this.finalQuality = finalQuality;
+            rapid = true;
+            correction = new float[3];
+            data = baseData = referenceMesh = mesh;
+            referencePoints = referenceNormals = new float[0];
+            baseCoverage = coverage != null ? coverage: new float[mesh.length / 4];
+            coverageArray = coverage;
+            count = mesh.length / SurfaceMesh.STRIDE;
+            area = SurfaceMesh.area(mesh);
+            vertices = ByteBuffer.allocateDirect(Math.max(4, mesh.length * 4)).order(ByteOrder.nativeOrder()).asFloatBuffer();
+            vertices.put(mesh).flip();
+            coverageValues = coverage == null ? null: buffer(coverage);
         }
         MeshData(int scan, ScanMap.Snapshot s, boolean finalQuality, boolean fastScan,MeshData previous,
                 java.util.function.UnaryOperator<float[]> assist,java.util.function.BiConsumer<Integer,String> progress) {
@@ -304,7 +342,8 @@ public final class MainActivity extends Activity {
             long now = SystemClock.elapsedRealtime();
             int interval = rapid ? MeshUpdatePolicy.intervalMs(s.confirmed): Math.max(650,
                 MeshUpdatePolicy.intervalMs(s.confirmed));
-            if ((scanning || highQuality) && (highQuality || s.confirmed > 0 || s.pending >= 12) && changed && (highQuality || now
+            if (depthMode) depthRefresh(highQuality, id, now);
+            else if ((scanning || highQuality) && (highQuality || s.confirmed > 0 || s.pending >= 12) && changed && (highQuality || now
                 - lastMeshBuild >= interval) && meshBusy.compareAndSet(false, true)) {
                 lastMeshBuild = now;
                 meshWorker.execute(() -> {
@@ -409,7 +448,9 @@ public final class MainActivity extends Activity {
         neuralAssist=!surfaceAtlasMode&&getIntent().getBooleanExtra(EXTRA_NEURAL_ASSIST,false);
         photos.setNeural(neuralAssist);
         ZoneGeometry.setLegacy(getIntent().getBooleanExtra(EXTRA_LEGACY_TOF,false));
-        map.setExtrinsics(new SensorExtrinsics(CalibrationSettings.load(this)));
+        tofExtrinsics=new SensorExtrinsics(CalibrationSettings.load(this));
+        map.setExtrinsics(tofExtrinsics);
+        depthMode=!surfaceAtlasMode&&getIntent().getBooleanExtra(EXTRA_DEPTH_FUSION,false);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         getWindow().setStatusBarColor(0xff151515);
         getWindow().setNavigationBarColor(0xff151515);
@@ -581,6 +622,7 @@ public final class MainActivity extends Activity {
         if (q.startsWith("Восстановление")) return "Позиция восстанавливается, держи телефон неподвижно";
         if (q.startsWith("Двигай")) return "Двигай телефон медленнее";
         if (q.startsWith("Скачок") || q.startsWith("Потеря")) return "Трекинг сбился, держи телефон неподвижно";
+        if (depthMode && depthIntegrated == 0) return "Плавно поводи телефоном из стороны в сторону: глубина строится по движению";
         return null;
     }
     private TextView label(String t, int size, int color) {
@@ -630,6 +672,10 @@ public final class MainActivity extends Activity {
             showPhotos = true;
             photos.clear();
             map.clear();
+            tsdf.clear();
+            depthSamples.clear();
+            depthBuiltVersion = -1;
+            depthIntegrated = 0;
             gate.reset();
             overlaySafe = false;
             poseQuality = "Стабилизация";
@@ -711,7 +757,10 @@ public final class MainActivity extends Activity {
                     Log.w(TAG, "High FPS unavailable", e);
                 }
                 Config config = new Config(ar);
-                config.setDepthMode(Config.DepthMode.DISABLED);
+                boolean depthAuto=ar.isDepthModeSupported(Config.DepthMode.AUTOMATIC);
+                Log.i(TAG,"ARCore depth supported="+depthAuto+" mode="+(depthMode?"depth":"tof"));
+                if(depthMode&&!depthAuto){depthMode=false;ui.post(()->Toast.makeText(this,"ARCore Depth недоступен, работает только ToF",Toast.LENGTH_LONG).show());}
+                config.setDepthMode(depthMode?Config.DepthMode.AUTOMATIC:Config.DepthMode.DISABLED);
                 config.setFocusMode(Config.FocusMode.AUTO);
                 config.setPlaneFindingMode(Config.PlaneFindingMode.DISABLED);
                 config.setLightEstimationMode(Config.LightEstimationMode.DISABLED);
@@ -1162,6 +1211,7 @@ public final class MainActivity extends Activity {
     }
     private void integrate(DepthFrame f, StampedPose p, long delta) {
         if (!scanning || p.scan != scanId || f.timeNs <= lastIntegrated) return;
+        if (depthMode) calibrateDepth(f, p);
         if (imu.fastAt(f.timeNs)) {
             dropped++;
             return;
@@ -1196,6 +1246,173 @@ public final class MainActivity extends Activity {
             }
             else dropped++;
         }
+    }
+    // сырая глубина ARCore + карта уверенности; поза камеры в системе скана (ориентация сенсора).
+    private void submitDepth(Frame frame, com.google.ar.core.Camera c, Pose reference, long ts) {
+        if (ts - lastDepthTs < 90_000_000L) return;
+        if (depthBusy.get()) { depthSkippedBusy++; return; }
+        DepthSample sample;
+        try (Image d = frame.acquireRawDepthImage16Bits(); Image cf = frame.acquireRawDepthConfidenceImage()) {
+            if (d.getTimestamp() == lastDepthImageTs) { depthSameImage++; return; }
+            lastDepthImageTs = d.getTimestamp();
+            int w = d.getWidth(), h = d.getHeight();
+            short[] depth = new short[w * h];
+            byte[] conf = new byte[w * h];
+            Image.Plane dp = d.getPlanes()[0], cp = cf.getPlanes()[0];
+            ByteBuffer db = dp.getBuffer().order(ByteOrder.nativeOrder()), cb = cp.getBuffer();
+            int drs = dp.getRowStride(), dps = dp.getPixelStride(), crs = cp.getRowStride(), cps = cp.getPixelStride();
+            for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+                depth[y * w + x] = db.getShort(y * drs + x * dps);
+                conf[y * w + x] = cb.get(y * crs + x * cps);
+            }
+            // глубина ARCore совпадает с полем зрения GPU-текстуры (16:9), не CPU-кадра 640x480.
+            CameraIntrinsics in = c.getTextureIntrinsics();
+            int[] dim = in.getImageDimensions();
+            float[] fl = in.getFocalLength(), pp = in.getPrincipalPoint();
+            float sx = w / (float) dim[0], sy = h / (float) dim[1];
+            Pose rel = reference.inverse().compose(c.getPose());
+            short[] dense = null;
+            try (Image full = frame.acquireDepthImage16Bits()) {
+                if (full.getWidth() == w && full.getHeight() == h) {
+                    Image.Plane fp = full.getPlanes()[0];
+                    ByteBuffer fb = fp.getBuffer().order(ByteOrder.nativeOrder());
+                    int frs = fp.getRowStride(), fps = fp.getPixelStride();
+                    dense = new short[w * h];
+                    for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) dense[y * w + x] = fb.getShort(y * frs + x * fps);
+                }
+            }
+            catch (RuntimeException e) {
+                dense = null;
+            }
+            sample = new DepthSample(depth, dense, conf, w, h, fl[0] * sx, fl[1] * sy, (pp[0] + .5f) * sx, (pp[1] + .5f) * sy,
+                rel.getTranslation(), rel.getRotationQuaternion());
+        }
+        catch (com.google.ar.core.exceptions.NotYetAvailableException e) {
+            return;
+        }
+        catch (RuntimeException e) {
+            Log.w(TAG, "Depth image", e);
+            return;
+        }
+        lastDepthTs = ts;
+        depthSubmitted++;
+        depthSamples.put(ts, sample);
+        while (depthSamples.size() > 12) depthSamples.pollFirstEntry();
+        int id = scanId;
+        depthBusy.set(true);
+        try {
+            depthWorker.execute(() -> {
+                try {
+                    if (!scanning || scanId != id) return;
+                    long t0 = SystemClock.elapsedRealtimeNanos();
+                    int used = tsdf.integrate(sample.depth, sample.conf, sample.dense, DENSE_WEIGHT, sample.w, sample.h, sample.fx, sample.fy, sample.cx,
+                        sample.cy, sample.t, sample.q, DEPTH_MIN_CONFIDENCE, DepthFusion.MAX_DEPTH);
+                    depthPixels = used;
+                    if (used > 0) depthIntegrated++;
+                    long ms = (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000;
+                    if (used > 0 && depthIntegrated % 10 == 0) Log.i(TAG, "DEPTHDIAG integrate ms=" + ms + " used=" + used + "/" + sample.w * sample.h
+                        + " frames=" + tsdf.frames() + " submitted=" + depthSubmitted + " skippedBusy=" + depthSkippedBusy + " sameImage=" + depthSameImage);
+                }
+                catch (RuntimeException e) {
+                    Log.e(TAG, "Depth fusion", e);
+                }
+                finally {
+                    depthBusy.set(false);
+                }
+            });
+        }
+        catch (RejectedExecutionException e) {
+            depthBusy.set(false);
+        }
+    }
+    // ToF измеряет абсолютную дальность; сравниваем с глубиной ARCore в тех же направлениях.
+    private void calibrateDepth(DepthFrame f, StampedPose p) {
+        DepthSample s = depthSamples.get(f.timeNs);
+        // ToF updates at 15 Hz and repeats each measurement in two camera frames: a repeated
+        // (stale) frame describes an older pose and must not be compared with fresh depth.
+        boolean fresh = !f.sameValues(lastCalibrationTof);
+        lastCalibrationTof = f;
+        if (s == null || !fresh) return;
+        float[] tofM = new float[64], arM = new float[64];
+        float[][] r = DepthFusion.rotation(s.q);
+        float[] frameRatios = new float[64];
+        int nr = 0;
+        for (int i = 0; i < 64; i++) {
+            int mm = f.mm[i];
+            if (mm < 150 || mm > 1400) continue;
+            float[] world = ScanMap.transform(tofExtrinsics.point(ScanMap.ray(i % 8, i / 8, mm, fov)), p.t, p.q);
+            float dx = world[0] - s.t[0], dy = world[1] - s.t[1], dz = world[2] - s.t[2];
+            float[] pc = {
+                r[0][0] * dx + r[1][0] * dy + r[2][0] * dz,
+                r[0][1] * dx + r[1][1] * dy + r[2][1] * dz,
+                r[0][2] * dx + r[1][2] * dy + r[2][2] * dz
+            };
+            float ar = DepthFusion.sampleDepth(s.depth, s.w, s.h, s.fx, s.fy, s.cx, s.cy, pc);
+            if (Float.isFinite(ar)) {
+                tofM[nr] = -pc[2];
+                arM[nr] = ar;
+                frameRatios[nr++] = -pc[2] / ar;
+            }
+        }
+        boolean used = tsdf.calibration.addFrame(tofM, arM, nr);
+        if (nr >= 8 && (calibFrames++ % 5) == 0) {
+            Arrays.sort(frameRatios, 0, nr);
+            Log.i(TAG, "DEPTHDIAG tof/ar used=" + used + " n=" + nr + " p25=" + frameRatios[nr / 4] + " med=" + frameRatios[nr / 2] + " p75=" + frameRatios[nr * 3 / 4]
+                + " scale=" + tsdf.calibration.scale());
+        }
+    }
+    private void depthRefresh(boolean highQuality, int id, long now) {
+        int version = tsdf.version();
+        boolean changed = attemptedScan != id || (highQuality ? !attemptedFinal: version != depthBuiltVersion);
+        if (!(scanning || highQuality) || !changed || tsdf.frames() == 0 && !highQuality) return;
+        if (!highQuality && now - lastMeshBuild < 1300) return;
+        if (!meshBusy.compareAndSet(false, true)) return;
+        lastMeshBuild = now;
+        meshWorker.execute(() -> {
+            int frames = map.status().frames;
+            try {
+                if (highQuality) {
+                    progress(id, 5, "Завершение слияния глубины");
+                    try {
+                        depthWorker.submit(() -> {}).get();
+                    }
+                    catch (Exception ignored) {
+                    }
+                    progress(id, 15, "Извлечение поверхности");
+                }
+                DepthFusion.Mesh m = tsdf.extractWithin(highQuality ? 2.5f: 1.2f, highQuality ? 200_000: 60_000, highQuality ? 1: 2);
+                if (highQuality) progress(id, 50, "Удаление шума");
+                m = DepthFusion.clean(m, highQuality ? 300: 40, highQuality ? .03f: 0);
+                if (scanId != id) return;
+                if (highQuality && m.data.length == 0) throw new IllegalStateException("нет данных глубины. Во время скана плавно двигай телефон вокруг объекта");
+                Log.i(TAG, "Depth mesh faces=" + m.data.length / 12 + " blocks=" + tsdf.blocks() + " frames=" + tsdf.frames()
+                    + " tofScale=" + tsdf.calibration.scale() + " tofSamples=" + tsdf.calibration.samples() + " final=" + highQuality);
+                MeshData made = new MeshData(id, frames, m.data, highQuality ? null: m.coverage, highQuality);
+                if (m.data.length > 0 || highQuality) {
+                    meshData = made;
+                    if (highQuality) ui.post(() -> {
+                        if (scanId == id && reviewing) fitReview(made.data, 4);
+                    });
+                }
+                depthBuiltVersion = version;
+                if (highQuality) progress(id, 72, "Геометрия готова");
+            }
+            catch (RuntimeException e) {
+                Log.e(TAG, "Depth mesh", e);
+                if (highQuality && scanId == id) {
+                    processingFailed = true;
+                    processingStage = "Ошибка обработки геометрии: " + e.getMessage();
+                }
+            }
+            finally {
+                if (scanId == id) {
+                    attemptedFrames = frames;
+                    attemptedScan = id;
+                    if (highQuality) attemptedFinal = true;
+                }
+                meshBusy.set(false);
+            }
+        });
     }
     private void process(Frame frame) {
         long ts = frame.getAndroidCameraTimestamp();
@@ -1280,6 +1497,7 @@ public final class MainActivity extends Activity {
             if (stableSince == 0) stableSince = ts;
             poses.put(ts, p);
             trim(poses);
+            if (depthMode) submitDepth(frame, c, reference, ts);
             drain();
         }
     }
@@ -1750,6 +1968,7 @@ public final class MainActivity extends Activity {
         ui.removeCallbacks(refresh);
         fusion.shutdownNow();
         meshWorker.shutdownNow();
+        depthWorker.shutdownNow();
         sceneAdvisor.close();
         worker.post(() -> {
             if (ar != null) {

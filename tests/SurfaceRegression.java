@@ -429,8 +429,127 @@ public final class SurfaceRegression {
         for(int i=0;i<6;i++)early|=g.accept(ts+=step,new float[]{-.5f,0,0},q);
         require(!early,"a brief stable streak after loss is not enough");
     }
+    // signed distance to a 20x15x3 cm box standing on a table plane (z=0), metres.
+    private static float sceneSdf(float x,float y,float z){
+        float qx=Math.abs(x)-.10f,qy=Math.abs(y)-.075f,qz=Math.abs(z-.015f)-.015f;
+        float ox=Math.max(qx,0),oy=Math.max(qy,0),oz=Math.max(qz,0);
+        float box=(float)Math.sqrt(ox*ox+oy*oy+oz*oz)+Math.min(Math.max(qx,Math.max(qy,qz)),0);
+        return Math.min(box,z);
+    }
+    private static float[] lookAt(float[] eye,float[] target){
+        float[] f=ScanMap.sub(target,eye);ScanMap.normalize(f);
+        float[] up={0,0,1};
+        float[] x=ScanMap.cross(f,up);ScanMap.normalize(x);
+        float[] y=ScanMap.cross(x,f);
+        // columns: X right, Y up, Z back
+        float m00=x[0],m01=y[0],m02=-f[0],m10=x[1],m11=y[1],m12=-f[1],m20=x[2],m21=y[2],m22=-f[2];
+        float tr=m00+m11+m22;float qw,qx,qy,qz;
+        if(tr>0){float s=(float)Math.sqrt(tr+1)*2;qw=.25f*s;qx=(m21-m12)/s;qy=(m02-m20)/s;qz=(m10-m01)/s;}
+        else if(m00>m11&&m00>m22){float s=(float)Math.sqrt(1+m00-m11-m22)*2;qw=(m21-m12)/s;qx=.25f*s;qy=(m01+m10)/s;qz=(m02+m20)/s;}
+        else if(m11>m22){float s=(float)Math.sqrt(1+m11-m00-m22)*2;qw=(m02-m20)/s;qx=(m01+m10)/s;qy=.25f*s;qz=(m12+m21)/s;}
+        else{float s=(float)Math.sqrt(1+m22-m00-m11)*2;qw=(m10-m01)/s;qx=(m02+m20)/s;qy=(m12+m21)/s;qz=.25f*s;}
+        return new float[]{qx,qy,qz,qw};
+    }
+    private static float[] bounds(float[] m){
+        float[] b={1e9f,1e9f,1e9f,-1e9f,-1e9f,-1e9f};
+        for(int i=0;i<m.length;i+=4)for(int k=0;k<3;k++){b[k]=Math.min(b[k],m[i+k]);b[k+3]=Math.max(b[k+3],m[i+k]);}
+        return b;
+    }
+    private static void depthFusion(){
+        int w=160,h=90;float fx=125,fy=125,cx=80,cy=45;
+        DepthFusion fusion=new DepthFusion(.006f);
+        java.util.Random rnd=new java.util.Random(3);
+        for(int k=0;k<24;k++){
+            double a=k*2*Math.PI/24;
+            float[] eye={(float)(.42*Math.cos(a)),(float)(.42*Math.sin(a)),.30f};
+            float[] q=lookAt(eye,new float[]{0,0,.02f});
+            float[][] r=DepthFusion.rotation(q);
+            short[] depth=new short[w*h];
+            for(int v=0;v<h;v++)for(int u=0;u<w;u++){
+                float xc=(u+.5f-cx)/fx,yc=-(v+.5f-cy)/fy,len=(float)Math.sqrt(xc*xc+yc*yc+1);
+                float rx=xc/len,ry=yc/len,rz=-1/len;
+                float dx=r[0][0]*rx+r[0][1]*ry+r[0][2]*rz,dy=r[1][0]*rx+r[1][1]*ry+r[1][2]*rz,dz=r[2][0]*rx+r[2][1]*ry+r[2][2]*rz;
+                float t=0;boolean hit=false;
+                for(int i=0;i<400&&t<1.5f;i++){float d=sceneSdf(eye[0]+dx*t,eye[1]+dy*t,eye[2]+dz*t);if(d<.0005f){hit=true;break;}t+=Math.max(d,.001f);}
+                if(!hit)continue;
+                float z=t/len+(float)rnd.nextGaussian()*.003f; // 3 mm noise
+                depth[v*w+u]=(short)Math.round(z*1000);
+            }
+            fusion.integrate(depth,null,w,h,fx,fy,cx,cy,eye,q,0,1.2f);
+        }
+        DepthFusion.Mesh capped=fusion.extractWithin(2,20_000);
+        require(capped.data.length/12<=20_000&&capped.data.length>0,"face budget respected: "+capped.data.length/12);
+        // the budgeted mesh must span the scene in both axes (no spatial truncation stripes).
+        float[] cb=bounds(capped.data);
+        require(cb[0]<-.15f&&cb[3]>.15f&&cb[1]<-.15f&&cb[4]>.15f,"budgeted mesh covers the scene: "+java.util.Arrays.toString(cb));
+        DepthFusion.Mesh coarse=fusion.extract(2,Integer.MAX_VALUE/16,2),fine=fusion.extract(2,Integer.MAX_VALUE/16,1);
+        require(coarse.data.length*2<fine.data.length,"stride 2 is much lighter: "+coarse.data.length/12+" vs "+fine.data.length/12);
+        float[] c2=bounds(coarse.data),f1=bounds(fine.data);
+        for(int i=0;i<2;i++)require(c2[i+3]-c2[i]>.6f*(f1[i+3]-f1[i]),"stride 2 keeps most of the extent: "+java.util.Arrays.toString(c2)+" vs "+java.util.Arrays.toString(f1));
+        DepthFusion.Mesh m=fusion.extract(2,200_000);
+        require(m.data.length>12*500,"dense surface extracted: "+m.data.length/12);
+        require(m.coverage.length==m.data.length/4,"coverage per vertex");
+        float[] err=new float[m.data.length/4];int n=0,top=0,side=0;
+        for(int i=0;i<m.data.length;i+=4){
+            float x=m.data[i],y=m.data[i+1],z=m.data[i+2];
+            if(Math.hypot(x,y)>.25f)continue; // table area actually observed
+            err[n++]=Math.abs(sceneSdf(x,y,z));
+            if(Math.abs(z-.03f)<.004f&&Math.abs(x)<.08f&&Math.abs(y)<.06f)top++;
+            if(Math.abs(Math.abs(x)-.10f)<.004f&&z>.005f&&z<.025f)side++;
+        }
+        float[] e=java.util.Arrays.copyOf(err,n);java.util.Arrays.sort(e);
+        float median=e[n/2],p90=e[(int)(n*.9)];
+        System.out.println("depthFusion: vertices="+n+" median="+median*1000+"mm p90="+p90*1000+"mm top="+top+" side="+side);
+        require(median<.0025f,"median surface error below 2.5 mm, got "+median);
+        require(p90<.006f,"90% of surface within 6 mm, got "+p90);
+        require(top>100&&side>20,"box top and sides reconstructed");
+        int up=0,down=0;
+        for(int i=0;i<m.data.length;i+=12){
+            float cxm=(m.data[i]+m.data[i+4]+m.data[i+8])/3,cym=(m.data[i+1]+m.data[i+5]+m.data[i+9])/3,czm=(m.data[i+2]+m.data[i+6]+m.data[i+10])/3;
+            if(Math.abs(czm-.03f)>.003f||Math.abs(cxm)>.08f||Math.abs(cym)>.06f)continue;
+            float ux=m.data[i+4]-m.data[i],uy=m.data[i+5]-m.data[i+1],vx=m.data[i+8]-m.data[i],vy=m.data[i+9]-m.data[i+1];
+            if(ux*vy-uy*vx>0)up++;else down++;
+        }
+        require(up>20*Math.max(1,down),"top face normals point out of the solid: up="+up+" down="+down);
+        // seamless cells: a closed component; a far noise island is removed by clean().
+        float[] island={.5f,.5f,.5f,1, .51f,.5f,.5f,1, .5f,.51f,.5f,1};
+        float[] withIsland=java.util.Arrays.copyOf(m.data,m.data.length+12);
+        System.arraycopy(island,0,withIsland,m.data.length,12);
+        float[] cov=java.util.Arrays.copyOf(m.coverage,m.coverage.length+3);
+        DepthFusion.Mesh cleaned=DepthFusion.clean(new DepthFusion.Mesh(withIsland,cov),50,.02f);
+        DepthFusion.Mesh base=DepthFusion.clean(m,50,.02f);
+        require(cleaned.data.length==base.data.length,"noise island removed: "+cleaned.data.length/12+" vs "+base.data.length/12);
+        require(base.data.length>m.data.length*9/10,"main surface is one connected component: "+base.data.length/12+" of "+m.data.length/12);
+        // ToF calibration: consistent 5% underestimate in ARCore depth is corrected.
+        DepthFusion.Calibration c=new DepthFusion.Calibration();
+        for(int i=0;i<400;i++)c.add(.50f*(1+(float)rnd.nextGaussian()*.01f),.50f/1.05f);
+        require(Math.abs(c.scale()-1.05f)<.01f,"ToF scale estimate, got "+c.scale());
+        // inconsistent frames (stale ToF while moving) are rejected; correction is clamped to 7%.
+        DepthFusion.Calibration g=new DepthFusion.Calibration();
+        float[] tof=new float[20],ar=new float[20];
+        for(int i=0;i<20;i++){tof[i]=.5f;ar[i]=.5f*(i%2==0?.7f:1.2f);}
+        require(!g.addFrame(tof,ar,20),"scattered frame rejected");
+        for(int i=0;i<20;i++)ar[i]=.5f/1.3f;
+        for(int k=0;k<30;k++)require(g.addFrame(tof,ar,20),"consistent frame accepted");
+        require(Math.abs(g.scale()-1.07f)<1e-4f,"scale clamped, got "+g.scale());
+        // dense depth fills where raw is missing, but raw measurements dominate where present.
+        DepthFusion both=new DepthFusion(.006f);
+        short[] raw=new short[16*9],dense=new short[16*9];byte[] conf=new byte[16*9];
+        java.util.Arrays.fill(dense,(short)500);
+        for(int i=0;i<raw.length;i+=2){raw[i]=(short)480;conf[i]=(byte)200;}
+        float[] eye={0,0,0},q0={0,0,0,1};
+        int used=both.integrate(raw,conf,dense,.3f,16,9,14,14,8,4.5f,eye,q0,60,1.2f);
+        require(used==raw.length,"raw and dense pixels used: "+used);
+        DepthFusion sparse=new DepthFusion(.006f);
+        short[] wall=new short[160*90],empty=new short[160*90];java.util.Arrays.fill(wall,(short)400);
+        sparse.integrate(empty,null,wall,.3f,160,90,125,125,80,45,eye,q0,60,1.2f);
+        require(sparse.extract(2.5f,10_000).data.length==0,"single weak frame is below the final threshold");
+        require(sparse.extractWithin(2.5f,10_000).data.length>0,"sparse scan still yields a surface");
+        int none=new DepthFusion(.006f).integrate(raw,conf,null,0,16,9,14,14,8,4.5f,eye,q0,60,1.2f);
+        require(none==raw.length/2,"without dense only raw pixels: "+none);
+    }
     public static void main(String[] args) {
-        optics();extrinsics();persistentPlane();foreground();coverage();incremental();planarRescan();texture();meshUnify();coverageQuality();protectedMesh();internalHole();textureCompletion();detailAndSpikes();waveRegression();branchedHoles();retopology();edgeRefinement();neuralFusion();surfaceAtlas();poseRelocalization();
+        optics();extrinsics();persistentPlane();foreground();coverage();incremental();planarRescan();texture();meshUnify();coverageQuality();protectedMesh();internalHole();textureCompletion();detailAndSpikes();waveRegression();branchedHoles();retopology();edgeRefinement();neuralFusion();surfaceAtlas();poseRelocalization();depthFusion();
         System.out.println("Surface regression checks passed");
     }
 }
