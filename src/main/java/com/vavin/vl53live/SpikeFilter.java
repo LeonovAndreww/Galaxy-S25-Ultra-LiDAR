@@ -9,7 +9,9 @@ final class SpikeFilter {
             float[][] next=new float[t.vertices.size()][];
             for(int i=0;i<next.length;i++){
                 MeshPolish.Vertex v=t.vertices.get(i);next[i]=v.p;
-                if(v.adjacent.size()<3)continue;
+                // A closed one-ring has as many faces as neighbours; fewer faces means an open
+                // boundary vertex, which must keep the measured outline instead of being pulled inward.
+                if(v.adjacent.size()<3||v.faces.size()<v.adjacent.size())continue;
                 ArrayList<Integer> ring=new ArrayList<>(v.adjacent);
                 ring.sort(Comparator.comparingDouble(j->ScanMap.distance(v.p,t.vertices.get(j).p)));
                 if(ring.size()>12)ring.subList(12,ring.size()).clear();
