@@ -445,7 +445,7 @@ public final class MainActivity extends Activity {
                 break;
                 case MotionEvent.ACTION_MOVE:
                 if (e.getPointerCount() == 1 && !pinch.isInProgress()) {
-                    orbitYaw +=(e.getX() - touchX) * .3f;
+                    orbitYaw -=(e.getX() - touchX) * .3f;
                     orbitPitch = ScanMap.clamp(orbitPitch + (e.getY() - touchY) * .3f, - 89, 89);
                 }
                 touchX = e.getX();
