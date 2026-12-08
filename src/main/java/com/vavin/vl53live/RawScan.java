@@ -1,0 +1,258 @@
+package com.vavin.vl53live;
+
+import java.io.*;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.zip.*;
+
+/**
+ * Records what a scan measured (ToF zones, ARCore depth, colour frames, all with poses) so the
+ * model can be rebuilt later, for example with the neural network switched on.
+ *
+ * File: gzip stream of "S25RAW" + version + flags, then tagged records, ending with 'E'.
+ */
+final class RawScan {
+    static final String EXT = ".s25raw";
+    private static final String MAGIC = "S25RAW";
+    private static final int VERSION = 1;
+    static final int FLAG_DEPTH = 1, FLAG_ATLAS = 2;
+    private static final byte TOF = 'T', CALIB = 'C', DEPTH = 'D', PHOTO = 'P', END = 'E';
+
+    interface PhotoCodec {
+        byte[] encode(int[] rgb, int w, int h);
+        int[] decode(byte[] data, int w, int h);
+    }
+
+    static final class Header {
+        final int version, flags;
+        final float fov;
+        final long started;
+        Header(int version, int flags, float fov, long started) {
+            this.version = version; this.flags = flags; this.fov = fov; this.started = started;
+        }
+        boolean depth() { return (flags & FLAG_DEPTH) != 0; }
+        boolean atlas() { return (flags & FLAG_ATLAS) != 0; }
+    }
+
+    /** Writes records on its own thread; when the disk falls behind, depth frames are skipped first. */
+    static final class Writer implements Closeable {
+        private static final int MAX_PENDING = 48;
+        final File file;
+        private final DataOutputStream out;
+        private final ExecutorService io = Executors.newSingleThreadExecutor(r -> new Thread(r, "raw-scan"));
+        private final AtomicInteger pending = new AtomicInteger();
+        private final PhotoCodec codec;
+        private volatile boolean failed, closed;
+        volatile int tof, depth, photos, skipped;
+
+        Writer(File file, int flags, float fov, PhotoCodec codec) throws IOException {
+            this.file = file;
+            this.codec = codec;
+            out = new DataOutputStream(new BufferedOutputStream(new GZIPOutputStream(new FileOutputStream(file), 1 << 16), 1 << 16));
+            out.writeUTF(MAGIC);
+            out.writeInt(VERSION);
+            out.writeInt(flags);
+            out.writeFloat(fov);
+            out.writeLong(System.currentTimeMillis());
+        }
+        boolean ok() { return !failed && !closed; }
+
+        private interface Job { void run(DataOutputStream o) throws IOException; }
+        private boolean submit(Job job, boolean droppable) {
+            if (!ok()) return false;
+            if (droppable && pending.get() >= MAX_PENDING) { skipped++; return false; }
+            pending.incrementAndGet();
+            try {
+                io.execute(() -> {
+                    try { if (!failed) job.run(out); }
+                    catch (IOException | RuntimeException e) { failed = true; }
+                    finally { pending.decrementAndGet(); }
+                });
+                return true;
+            }
+            catch (RejectedExecutionException e) {
+                pending.decrementAndGet();
+                return false;
+            }
+        }
+
+        void tof(DepthFrame f, float[] t, float[] q, int near, int limit, float angle, boolean fast) {
+            int[] mm = f.mm.clone(), flags = f.flags.clone();
+            float[] tt = t.clone(), qq = q.clone();
+            long ts = f.timeNs;
+            if (submit(o -> {
+                o.writeByte(TOF);
+                o.writeLong(ts);
+                writeFloats(o, tt); writeFloats(o, qq);
+                o.writeInt(near); o.writeInt(limit); o.writeFloat(angle); o.writeBoolean(fast);
+                for (int i = 0; i < 64; i++) { o.writeShort(mm[i]); o.writeByte(flags[i]); }
+            }, false)) tof++;
+        }
+        void calibration(float[] tofM, float[] arM, int n) {
+            float[] a = Arrays.copyOf(tofM, n), b = Arrays.copyOf(arM, n);
+            submit(o -> {
+                o.writeByte(CALIB);
+                o.writeInt(n);
+                writeFloats(o, a); writeFloats(o, b);
+            }, false);
+        }
+        void depth(long ts, short[] depthMm, byte[] conf, short[] dense, int w, int h, float fx, float fy, float cx, float cy,
+                   float[] t, float[] q) {
+            if (submit(o -> {
+                o.writeByte(DEPTH);
+                o.writeLong(ts);
+                o.writeInt(w); o.writeInt(h);
+                o.writeFloat(fx); o.writeFloat(fy); o.writeFloat(cx); o.writeFloat(cy);
+                writeFloats(o, t); writeFloats(o, q);
+                writeShorts(o, depthMm);
+                o.write(conf);
+                o.writeBoolean(dense != null);
+                if (dense != null) writeShorts(o, dense);
+            }, true)) depth++;
+        }
+        void photo(PhotoMesh.Frame f) {
+            if (submit(o -> {
+                byte[] jpeg = codec.encode(f.rgb, PhotoMesh.W, PhotoMesh.H);
+                if (jpeg == null) return;
+                o.writeByte(PHOTO);
+                o.writeLong(f.ts);
+                writeFloats(o, f.t); writeFloats(o, f.q);
+                o.writeFloat(f.fx); o.writeFloat(f.fy); o.writeFloat(f.cx); o.writeFloat(f.cy);
+                o.writeInt(jpeg.length);
+                o.write(jpeg);
+            }, false)) photos++;
+        }
+        /** Finishes the file. Returns false if anything failed (the partial file is deleted). */
+        boolean finish() {
+            if (closed) return !failed;
+            submit(o -> o.writeByte(END), false);
+            closed = true;
+            io.shutdown();
+            try { io.awaitTermination(30, TimeUnit.SECONDS); }
+            catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            try { out.close(); }
+            catch (IOException e) { failed = true; }
+            if (failed || tof == 0) file.delete();
+            return !failed && tof > 0;
+        }
+        @Override public void close() {
+            closed = true;
+            io.shutdownNow();
+            try { out.close(); } catch (IOException ignored) {}
+            file.delete();
+        }
+    }
+
+    interface Sink {
+        void tof(DepthFrame f, float[] t, float[] q, int near, int limit, float angle, boolean fast);
+        void calibration(float[] tof, float[] ar, int n);
+        void depth(short[] depth, byte[] conf, short[] dense, int w, int h, float fx, float fy, float cx, float cy, float[] t, float[] q);
+        void photo(PhotoMesh.Frame f);
+        /** returns false to stop reading */
+        boolean progress(long read, long total);
+    }
+
+    static Header header(File file) throws IOException {
+        try (DataInputStream in = open(file)) { return header(in); }
+    }
+    private static DataInputStream open(File file) throws IOException {
+        return new DataInputStream(new BufferedInputStream(new GZIPInputStream(new FileInputStream(file), 1 << 16), 1 << 16));
+    }
+    private static Header header(DataInputStream in) throws IOException {
+        if (!MAGIC.equals(in.readUTF())) throw new IOException("not a raw scan");
+        int version = in.readInt();
+        if (version != VERSION) throw new IOException("unsupported raw scan version " + version);
+        return new Header(version, in.readInt(), in.readFloat(), in.readLong());
+    }
+
+    /** Replays a file into the sink. A truncated file (app killed mid-scan) replays what is there. */
+    static Header read(File file, Sink sink, PhotoCodec codec) throws IOException {
+        long total = Math.max(1, file.length());
+        try (FileInputStream fin = new FileInputStream(file);
+             DataInputStream in = new DataInputStream(new BufferedInputStream(new GZIPInputStream(fin, 1 << 16), 1 << 16))) {
+            Header h = header(in);
+            int records = 0;
+            while (true) {
+                int tag;
+                try { tag = in.readByte(); }
+                catch (EOFException e) { break; }
+                if (tag == END) break;
+                try {
+                    if (tag == TOF) {
+                        long ts = in.readLong();
+                        float[] t = readFloats(in, 3), q = readFloats(in, 4);
+                        int near = in.readInt(), limit = in.readInt();
+                        float angle = in.readFloat();
+                        boolean fast = in.readBoolean();
+                        int[] mm = new int[64], flags = new int[64];
+                        for (int i = 0; i < 64; i++) { mm[i] = in.readShort() & 0xffff; flags[i] = in.readByte(); }
+                        sink.tof(DepthFrame.of(ts, mm, flags), t, q, near, limit, angle, fast);
+                    }
+                    else if (tag == CALIB) {
+                        int n = in.readInt();
+                        sink.calibration(readFloats(in, n), readFloats(in, n), n);
+                    }
+                    else if (tag == DEPTH) {
+                        in.readLong();
+                        int w = in.readInt(), hh = in.readInt();
+                        if (w <= 0 || hh <= 0 || w * hh > 4_000_000) throw new IOException("bad depth size");
+                        float fx = in.readFloat(), fy = in.readFloat(), cx = in.readFloat(), cy = in.readFloat();
+                        float[] t = readFloats(in, 3), q = readFloats(in, 4);
+                        short[] d = readShorts(in, w * hh);
+                        byte[] c = new byte[w * hh];
+                        in.readFully(c);
+                        short[] dense = in.readBoolean() ? readShorts(in, w * hh) : null;
+                        sink.depth(d, c, dense, w, hh, fx, fy, cx, cy, t, q);
+                    }
+                    else if (tag == PHOTO) {
+                        long ts = in.readLong();
+                        float[] t = readFloats(in, 3), q = readFloats(in, 4);
+                        float fx = in.readFloat(), fy = in.readFloat(), cx = in.readFloat(), cy = in.readFloat();
+                        int n = in.readInt();
+                        if (n <= 0 || n > 8_000_000) throw new IOException("bad photo size");
+                        byte[] jpeg = new byte[n];
+                        in.readFully(jpeg);
+                        int[] rgb = codec.decode(jpeg, PhotoMesh.W, PhotoMesh.H);
+                        if (rgb != null) sink.photo(new PhotoMesh.Frame(ts, t, q, fx, fy, cx, cy, rgb));
+                    }
+                    else throw new IOException("bad record " + tag);
+                }
+                catch (EOFException e) { break; }
+                if (++records % 32 == 0 && !sink.progress(fin.getChannel().position(), total)) break;
+            }
+            return h;
+        }
+    }
+
+    /** Raw scans live in the app's own folder; only the newest few are kept. */
+    static File[] list(File dir) {
+        File[] files = dir == null ? null : dir.listFiles((d, n) -> n.endsWith(EXT));
+        if (files == null) return new File[0];
+        Arrays.sort(files, (a, b) -> Long.compare(b.lastModified(), a.lastModified()));
+        return files;
+    }
+    static void prune(File dir, int keep) {
+        File[] files = list(dir);
+        for (int i = keep; i < files.length; i++) files[i].delete();
+    }
+
+    private static void writeFloats(DataOutputStream o, float[] v) throws IOException { for (float x : v) o.writeFloat(x); }
+    private static void writeShorts(DataOutputStream o, short[] v) throws IOException {
+        byte[] b = new byte[v.length * 2];
+        for (int i = 0; i < v.length; i++) { b[2 * i] = (byte) (v[i] >> 8); b[2 * i + 1] = (byte) v[i]; }
+        o.write(b);
+    }
+    private static float[] readFloats(DataInputStream in, int n) throws IOException {
+        float[] v = new float[n];
+        for (int i = 0; i < n; i++) v[i] = in.readFloat();
+        return v;
+    }
+    private static short[] readShorts(DataInputStream in, int n) throws IOException {
+        byte[] b = new byte[n * 2];
+        in.readFully(b);
+        short[] v = new short[n];
+        for (int i = 0; i < n; i++) v[i] = (short) ((b[2 * i] << 8) | (b[2 * i + 1] & 0xff));
+        return v;
+    }
+}

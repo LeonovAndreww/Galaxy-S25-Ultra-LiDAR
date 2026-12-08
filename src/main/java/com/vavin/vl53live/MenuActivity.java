@@ -46,7 +46,7 @@ public final class MenuActivity extends Activity {
         root.addView(normal, new LinearLayout.LayoutParams(-1, dp(56)));
         CheckBox assist = new CheckBox(this);
         assist.setId(0x10010001);
-        assist.setText("Использовать нейросеть для помощи LiDAR");
+        assist.setText("Уточнять модель нейросетью (Depth Anything V2)");
         assist.setTextColor(0xffeeeeee);
         assist.setChecked(false);
         root.addView(assist, new LinearLayout.LayoutParams(-1, -2));
@@ -65,7 +65,7 @@ public final class MenuActivity extends Activity {
         depth.setOnClickListener(v -> {
             Intent intent = new Intent(this, MainActivity.class);
             intent.putExtra(MainActivity.EXTRA_DEPTH_FUSION, true);
-            intent.putExtra(MainActivity.EXTRA_NEURAL_ASSIST, false);
+            intent.putExtra(MainActivity.EXTRA_NEURAL_ASSIST, assist.isChecked());
             intent.putExtra(MainActivity.EXTRA_LEGACY_TOF, legacy.isChecked());
             startActivity(intent);
         });
@@ -79,6 +79,13 @@ public final class MenuActivity extends Activity {
             startActivity(intent);
         });
         root.addView(surface,new LinearLayout.LayoutParams(-1,dp(64)));
+        Button replay = new Button(this);
+        replay.setAllCaps(false);
+        replay.setText("Пересчитать сохранённый скан");
+        replay.setOnClickListener(v -> chooseRaw());
+        LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(-1, dp(56));
+        rp.topMargin = dp(12);
+        root.addView(replay, rp);
         Button macro = new Button(this);
         macro.setAllCaps(false);
         macro.setText("Макросканирование");
@@ -92,5 +99,65 @@ public final class MenuActivity extends Activity {
             .setItems(new String[]{"Смещение камеры относительно сенсора"},(d,i)->CalibrationSettings.show(this)).show());
         root.addView(settings,new LinearLayout.LayoutParams(-1,dp(52)));
         setContentView(root);
+    }
+
+    private void chooseRaw() {
+        java.io.File[] files = RawScan.list(getExternalFilesDir("raw"));
+        if (files.length == 0) {
+            Toast.makeText(this, "Сохранённых сканов пока нет. Сырые данные записываются при каждом сканировании", Toast.LENGTH_LONG).show();
+            return;
+        }
+        String[] names = new String[files.length];
+        java.text.SimpleDateFormat date = new java.text.SimpleDateFormat("d MMM HH:mm", java.util.Locale.getDefault());
+        for (int i = 0; i < files.length; i++) {
+            String mode;
+            try {
+                RawScan.Header h = RawScan.header(files[i]);
+                mode = h.depth() ? "глубинный": h.atlas() ? "поверхностный": "обычный";
+            }
+            catch (java.io.IOException e) {
+                mode = "повреждён";
+            }
+            names[i] = date.format(new java.util.Date(files[i].lastModified())) + " • " + mode + " • "
+                + Math.max(1, files[i].length() >> 20) + " МБ";
+        }
+        new android.app.AlertDialog.Builder(this).setTitle("Сохранённые сканы").setItems(names, (d, i) -> rawActions(files[i])).show();
+    }
+    private void rawActions(java.io.File file) {
+        String[] actions = {"Пересчитать", "Пересчитать с нейросетью", "Сохранить копию в Загрузки", "Удалить"};
+        new android.app.AlertDialog.Builder(this).setTitle(file.getName()).setItems(actions, (d, i) -> {
+            if (i <= 1) {
+                Intent intent = new Intent(this, MainActivity.class);
+                intent.putExtra(MainActivity.EXTRA_REPLAY, file.getAbsolutePath());
+                intent.putExtra(MainActivity.EXTRA_NEURAL_ASSIST, i == 1);
+                startActivity(intent);
+            }
+            else if (i == 2) exportRaw(file);
+            else new android.app.AlertDialog.Builder(this).setMessage("Удалить " + file.getName() + "?")
+                .setPositiveButton("Удалить", (x, y) -> file.delete()).setNegativeButton("Отмена", null).show();
+        }).show();
+    }
+    private void exportRaw(java.io.File file) {
+        new Thread(() -> {
+            String result;
+            android.content.ContentValues v = new android.content.ContentValues();
+            v.put(android.provider.MediaStore.Downloads.DISPLAY_NAME, file.getName());
+            v.put(android.provider.MediaStore.Downloads.MIME_TYPE, "application/octet-stream");
+            v.put(android.provider.MediaStore.Downloads.RELATIVE_PATH, android.os.Environment.DIRECTORY_DOWNLOADS);
+            android.net.Uri uri = getContentResolver().insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+            try (java.io.InputStream in = new java.io.FileInputStream(file);
+                 java.io.OutputStream out = uri == null ? null: getContentResolver().openOutputStream(uri)) {
+                if (out == null) throw new java.io.IOException("MediaStore");
+                byte[] buf = new byte[1 << 16];
+                for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+                result = "Сырой скан сохранён в Загрузки";
+            }
+            catch (java.io.IOException e) {
+                if (uri != null) getContentResolver().delete(uri, null, null);
+                result = "Не удалось сохранить: " + e.getMessage();
+            }
+            String message = result;
+            runOnUiThread(() -> Toast.makeText(this, message, Toast.LENGTH_LONG).show());
+        }, "raw-export").start();
     }
 }

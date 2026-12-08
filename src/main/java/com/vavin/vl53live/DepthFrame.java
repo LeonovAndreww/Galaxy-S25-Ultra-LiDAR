@@ -28,6 +28,19 @@ final class DepthFrame {
         }
         return f;
     }
+    /** rebuilds a frame stored by RawScan (values already in zone order). */
+    static DepthFrame of(long timestamp, int[] mm, int[] flags) {
+        DepthFrame f = new DepthFrame(timestamp);
+        for (int i = 0; i < 64; i++) {
+            f.flags[i] = flags[i];
+            if (mm[i] <= 0) continue;
+            f.mm[i] = mm[i];
+            f.count++;
+            f.min = Math.min(f.min, mm[i]);
+            f.max = Math.max(f.max, mm[i]);
+        }
+        return f;
+    }
     // ориентация tof samsung: поворот на 90 градусов по часовой относительно камеры.
     static int index(int x, int y) {
         return x * 8 + 7 - y;

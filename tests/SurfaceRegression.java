@@ -588,8 +588,64 @@ public final class SurfaceRegression {
         require(top>200&&bottom>200,"both faces of a 5 mm plate are reconstructed: top="+top+" bottom="+bottom);
         require(wrongTop<top/10&&wrongBottom<bottom/10,"faces point outwards");
     }
+    private static void rawScanRoundTrip() throws Exception {
+        java.io.File file=java.io.File.createTempFile("scan",RawScan.EXT);file.deleteOnExit();
+        RawScan.PhotoCodec codec=new RawScan.PhotoCodec(){
+            public byte[] encode(int[] rgb,int w,int h){java.nio.ByteBuffer b=java.nio.ByteBuffer.allocate(rgb.length*4);b.asIntBuffer().put(rgb);return b.array();}
+            public int[] decode(byte[] d,int w,int h){int[] v=new int[w*h];java.nio.ByteBuffer.wrap(d).asIntBuffer().get(v);return v;}
+        };
+        RawScan.Writer w=new RawScan.Writer(file,RawScan.FLAG_DEPTH,44.5f,codec);
+        int[] info={13,9};int[] data=new int[468];
+        for(int y=0;y<8;y++)for(int x=0;x<8;x++)data[(y*13+x)*4+1]=(x==3&&y==4)?0:(400+x*10+y)|((x&1)<<13);
+        DepthFrame f=DepthFrame.decode(info,data,123456789L);
+        w.tof(f,new float[]{.1f,.2f,.3f},new float[]{0,0,0,1},120,1400,44.5f,true);
+        w.calibration(new float[]{1,2,3},new float[]{1.1f,2.1f,3.1f},3);
+        short[] depth=new short[16*9];byte[] conf=new byte[16*9];
+        for(int i=0;i<depth.length;i++){depth[i]=(short)(300+i);conf[i]=(byte)(i*7);}
+        depth[5]=(short)40000;
+        w.depth(5L,depth,conf,null,16,9,10,11,8,4.5f,new float[]{1,2,3},new float[]{0,.6f,0,.8f});
+        int[] rgb=new int[PhotoMesh.W*PhotoMesh.H];for(int i=0;i<rgb.length;i++)rgb[i]=0xff000000|i;
+        w.photo(new PhotoMesh.Frame(77L,new float[]{0,0,0},new float[]{0,0,0,1},400,400,256,192,rgb));
+        require(w.finish(),"raw scan written");
+        int[] seen=new int[4];
+        RawScan.Header h=RawScan.read(file,new RawScan.Sink(){
+            public void tof(DepthFrame g,float[] t,float[] q,int near,int limit,float angle,boolean fast){
+                seen[0]++;
+                require(g.timeNs==f.timeNs&&java.util.Arrays.equals(g.mm,f.mm)&&java.util.Arrays.equals(g.flags,f.flags),"ToF zones survive");
+                require(g.count==f.count&&g.min==f.min&&g.max==f.max&&g.sameValues(f),"ToF stats rebuilt");
+                require(t[2]==.3f&&q[3]==1&&near==120&&limit==1400&&angle==44.5f&&fast,"ToF pose and limits survive");
+            }
+            public void calibration(float[] a,float[] b,int n){seen[1]++;require(n==3&&a[2]==3&&b[0]==1.1f,"calibration pairs survive");}
+            public void depth(short[] d,byte[] c,short[] dense,int ww,int hh,float fx,float fy,float cx,float cy,float[] t,float[] q){
+                seen[2]++;
+                require(java.util.Arrays.equals(d,depth)&&java.util.Arrays.equals(c,conf)&&dense==null,"depth and confidence survive");
+                require(ww==16&&hh==9&&fy==11&&cy==4.5f&&q[1]==.6f,"intrinsics and pose survive");
+            }
+            public void photo(PhotoMesh.Frame p){seen[3]++;require(p.ts==77&&p.cx==256&&java.util.Arrays.equals(p.rgb,rgb),"photo survives");}
+            public boolean progress(long read,long total){return true;}
+        },codec);
+        require(h.depth()&&!h.atlas()&&h.fov==44.5f,"raw header");
+        require(seen[0]==1&&seen[1]==1&&seen[2]==1&&seen[3]==1,"all records replayed: "+java.util.Arrays.toString(seen));
+        // an interrupted recording (app killed) still replays what was written
+        byte[] all=java.nio.file.Files.readAllBytes(file.toPath());
+        java.io.ByteArrayOutputStream plain=new java.io.ByteArrayOutputStream();
+        try(java.util.zip.GZIPInputStream in=new java.util.zip.GZIPInputStream(new java.io.ByteArrayInputStream(all))){in.transferTo(plain);}
+        byte[] body=plain.toByteArray();
+        java.io.File cut=java.io.File.createTempFile("cut",RawScan.EXT);cut.deleteOnExit();
+        try(java.util.zip.GZIPOutputStream out=new java.util.zip.GZIPOutputStream(new java.io.FileOutputStream(cut))){out.write(body,0,body.length-40);}
+        int[] partial=new int[1];
+        RawScan.read(cut,new RawScan.Sink(){
+            public void tof(DepthFrame g,float[] t,float[] q,int near,int limit,float angle,boolean fast){partial[0]++;}
+            public void calibration(float[] a,float[] b,int n){partial[0]++;}
+            public void depth(short[] d,byte[] c,short[] dense,int ww,int hh,float fx,float fy,float cx,float cy,float[] t,float[] q){partial[0]++;}
+            public void photo(PhotoMesh.Frame p){partial[0]++;}
+            public boolean progress(long read,long total){return true;}
+        },codec);
+        require(partial[0]==3,"truncated file keeps complete records: "+partial[0]);
+    }
     public static void main(String[] args) {
         optics();extrinsics();persistentPlane();foreground();coverage();incremental();planarRescan();texture();meshUnify();coverageQuality();protectedMesh();internalHole();textureCompletion();detailAndSpikes();waveRegression();branchedHoles();retopology();edgeRefinement();neuralFusion();surfaceAtlas();poseRelocalization();depthFusion();thinPlate();
+        try{rawScanRoundTrip();}catch(Exception e){throw new AssertionError("raw scan",e);}
         System.out.println("Surface regression checks passed");
     }
 }

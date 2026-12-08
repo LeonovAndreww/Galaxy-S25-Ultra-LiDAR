@@ -35,6 +35,28 @@ public final class MainActivity extends Activity {
     static final String EXTRA_LEGACY_TOF="legacy_tof";
     static final String EXTRA_SURFACE_ATLAS="surface_atlas";
     static final String EXTRA_DEPTH_FUSION="depth_fusion";
+    static final String EXTRA_REPLAY="replay";
+    static final int RAW_KEEP=5;
+    // raw recording of the current scan and replay of a stored one
+    private volatile RawScan.Writer raw;
+    private java.io.File replayFile;
+    private volatile boolean replaying;
+    private boolean replayStarted;
+    private volatile int replayPercent;
+    static final RawScan.PhotoCodec JPEG=new RawScan.PhotoCodec(){
+        public byte[] encode(int[] rgb,int w,int h){
+            android.graphics.Bitmap b=android.graphics.Bitmap.createBitmap(rgb,w,h,android.graphics.Bitmap.Config.ARGB_8888);
+            java.io.ByteArrayOutputStream o=new java.io.ByteArrayOutputStream(64*1024);
+            b.compress(android.graphics.Bitmap.CompressFormat.JPEG,92,o);b.recycle();
+            return o.toByteArray();
+        }
+        public int[] decode(byte[] data,int w,int h){
+            android.graphics.Bitmap b=android.graphics.BitmapFactory.decodeByteArray(data,0,data.length);
+            if(b==null||b.getWidth()!=w||b.getHeight()!=h)return null;
+            int[] rgb=new int[w*h];b.getPixels(rgb,0,w,0,0,w,h);b.recycle();
+            return rgb;
+        }
+    };
     // плотная глубина ARCore (160x90 на S25 Ultra) + масштаб по ToF, объёмное слияние TSDF.
     private volatile boolean depthMode;
     private final DepthFusion tsdf=new DepthFusion(.006f);
@@ -415,7 +437,7 @@ public final class MainActivity extends Activity {
             }
             if (neuralLabel != null) neuralLabel.setText(neuralState);
             if (start != null) {
-                start.setVisibility(scanComplete ? View.GONE: View.VISIBLE);
+                start.setVisibility(scanComplete || replayFile != null ? View.GONE: View.VISIBLE);
                 start.setText(scanning ? "Завершить сканирование": "Начать сканирование");
             }
             if (qualityLegend != null) qualityLegend.setVisibility(scanning ? View.VISIBLE: View.GONE);
@@ -425,7 +447,7 @@ public final class MainActivity extends Activity {
                 if (hint != null) trackingHint.setText(hint);
             }
             if (afButton != null) {
-                afButton.setVisibility(scanComplete ? View.GONE: View.VISIBLE);
+                afButton.setVisibility(scanComplete || replayFile != null ? View.GONE: View.VISIBLE);
                 afButton.setEnabled(!scanning && !afSwitching);
             }
             if(viewButton!=null)viewButton.setVisibility(View.GONE);
@@ -451,6 +473,21 @@ public final class MainActivity extends Activity {
         tofExtrinsics=new SensorExtrinsics(CalibrationSettings.load(this));
         map.setExtrinsics(tofExtrinsics);
         depthMode=!surfaceAtlasMode&&getIntent().getBooleanExtra(EXTRA_DEPTH_FUSION,false);
+        String replayPath=getIntent().getStringExtra(EXTRA_REPLAY);
+        if(replayPath!=null){
+            replayFile=new java.io.File(replayPath);
+            try{
+                RawScan.Header h=RawScan.header(replayFile);
+                surfaceAtlasMode=h.atlas();map.setSurfaceAtlas(surfaceAtlasMode);
+                neuralAssist=!surfaceAtlasMode&&getIntent().getBooleanExtra(EXTRA_NEURAL_ASSIST,false);
+                photos.setNeural(neuralAssist);
+                depthMode=h.depth();fov=h.fov;
+            }catch(IOException e){
+                Toast.makeText(this,"Не удалось открыть сырой скан: "+e.getMessage(),Toast.LENGTH_LONG).show();
+                finish();
+                return;
+            }
+        }
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         getWindow().setStatusBarColor(0xff151515);
         getWindow().setNavigationBarColor(0xff151515);
@@ -568,7 +605,7 @@ public final class MainActivity extends Activity {
         export = button(actions, "Сохранить модель",() -> save());
         export.setVisibility(View.GONE);
         export.setEnabled(false);
-        if (!permitted()) requestPermissions(new String[] {
+        if (replayFile == null && !permitted()) requestPermissions(new String[] {
             Manifest.permission.CAMERA
         }, 7);
     }
@@ -616,6 +653,7 @@ public final class MainActivity extends Activity {
     }
     // объясняем пользователю, почему сетка скрыта и скан не пополняется.
     private String trackingHintText() {
+        if (replaying) return "Пересчёт сохранённого скана: " + replayPercent + "%";
         String t = tracking, q = poseQuality;
         if (!"TRACKING".equals(t))
             return "Трекинг потерян. Наведи камеру на уже отсканированную часть или на детали обстановки и держи телефон спокойно";
@@ -655,6 +693,11 @@ public final class MainActivity extends Activity {
             Toast.makeText(this, "Дождись TRACKING и свежих DOF", Toast.LENGTH_SHORT).show();
             return;
         }
+        resetScan();
+        setReview(false);
+        openRaw();
+    }
+    private void resetScan() {
         synchronized (pairing) {
             scanId++;
             poseEpoch++;
@@ -691,12 +734,85 @@ public final class MainActivity extends Activity {
             scanComplete = false;
             processingPercent=0;processingStage="";processingFailed=false;
         }
-        setReview(false);
+    }
+    private void openRaw() {
+        closeRaw();
+        java.io.File dir = getExternalFilesDir("raw");
+        if (dir == null || !(dir.isDirectory() || dir.mkdirs())) return;
+        RawScan.prune(dir, RAW_KEEP - 1);
+        String name = "S25_LiDAR_" + new java.text.SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date()) + RawScan.EXT;
+        try {
+            raw = new RawScan.Writer(new java.io.File(dir, name), (depthMode ? RawScan.FLAG_DEPTH: 0) | (surfaceAtlasMode ? RawScan.FLAG_ATLAS: 0), fov, JPEG);
+        }
+        catch (IOException e) {
+            Log.w(TAG, "Raw scan recording unavailable", e);
+            raw = null;
+        }
+    }
+    private void closeRaw() {
+        RawScan.Writer w = raw;
+        raw = null;
+        if (w == null) return;
+        new Thread(() -> {
+            boolean ok = w.finish();
+            Log.i(TAG, "Raw scan " + w.file.getName() + " ok=" + ok + " tof=" + w.tof + " depth=" + w.depth + " photos=" + w.photos
+                + " skipped=" + w.skipped + " bytes=" + w.file.length());
+        }, "raw-close").start();
+    }
+    private void startReplay() {
+        if (replayStarted) return;
+        replayStarted = true;
+        resetScan();
+        replaying = true;
+        replayPercent = 0;
+        setReview(true);
+        java.io.File file = replayFile;
+        new Thread(() -> {
+            String error = null;
+            try {
+                RawScan.read(file, new RawScan.Sink() {
+                    public void tof(DepthFrame f, float[] t, float[] q, int near, int limit, float angle, boolean fast) {
+                        synchronized (map) {
+                            accepted += map.add(f, t, q, near, limit, angle, false, fast);
+                            map.pose(f.timeNs, t, q);
+                        }
+                        matched++;
+                    }
+                    public void calibration(float[] tof, float[] ar, int n) {
+                        tsdf.calibration.addFrame(tof, ar, n);
+                    }
+                    public void depth(short[] d, byte[] c, short[] dense, int w, int h, float fx, float fy, float cx, float cy, float[] t, float[] q) {
+                        int used = tsdf.integrate(d, c, dense, DENSE_WEIGHT, w, h, fx, fy, cx, cy, t, q, DEPTH_MIN_CONFIDENCE, DepthFusion.MAX_DEPTH);
+                        if (used > 0) depthIntegrated++;
+                    }
+                    public void photo(PhotoMesh.Frame f) {
+                        photos.add(f);
+                        photoState = "RGB: " + photos.size();
+                    }
+                    public boolean progress(long read, long total) {
+                        replayPercent = (int) Math.min(99, 100 * read / total);
+                        return !isDestroyed();
+                    }
+                }, JPEG);
+            }
+            catch (IOException | RuntimeException e) {
+                Log.e(TAG, "Replay", e);
+                error = e.getMessage();
+            }
+            String message = error;
+            replayPercent = 100;
+            ui.post(() -> {
+                replaying = false;
+                if (message != null) Toast.makeText(this, "Сырой скан прочитан не полностью: " + message, Toast.LENGTH_LONG).show();
+                if (!isDestroyed()) finishScan();
+            });
+        }, "replay").start();
     }
     private void requestFinishScan() {
         if(scanning)finishScan();
     }
     private void finishScan() {
+        closeRaw();
         boolean was = scanning;
         synchronized (pairing) {
             scanning = false;
@@ -722,11 +838,18 @@ public final class MainActivity extends Activity {
         imu.start(worker);
         ui.removeCallbacks(refresh);
         ui.post(refresh);
-        if (permitted()) setup();
+        if (replayFile != null) {
+            if (!glResumed) {
+                gl.onResume();
+                glResumed = true;
+            }
+            startReplay();
+        }
+        else if (permitted()) setup();
     }
     @Override public void onRequestPermissionsResult(int r, String[] p, int[] g) {
         super.onRequestPermissionsResult(r, p, g);
-        if (r == 7 && permitted() && resumed) setup();
+        if (r == 7 && permitted() && resumed && replayFile == null) setup();
         else cameraState = "Нет разрешения на камеру";
     }
     private void setup() {
@@ -1225,8 +1348,11 @@ public final class MainActivity extends Activity {
         Runnable job = () -> {
             synchronized (map) {
                 if (!scanning || p.scan != scanId || epoch != poseEpoch) return;
-                int n = map.add(f, p.t, p.q, NEAR, limit, angle, false, fastScan);
+                boolean fast = fastScan;
+                int n = map.add(f, p.t, p.q, NEAR, limit, angle, false, fast);
                 map.pose(f.timeNs, p.t, p.q);
+                RawScan.Writer w = raw;
+                if (w != null) w.tof(f, p.t, p.q, NEAR, limit, angle, fast);
                 if (scanning && p.scan == scanId) accepted += n;
             }
         };
@@ -1304,6 +1430,8 @@ public final class MainActivity extends Activity {
             depthWorker.execute(() -> {
                 try {
                     if (!scanning || scanId != id) return;
+                    RawScan.Writer w = raw;
+                    if (w != null) w.depth(ts, sample.depth, sample.conf, sample.dense, sample.w, sample.h, sample.fx, sample.fy, sample.cx, sample.cy, sample.t, sample.q);
                     long t0 = SystemClock.elapsedRealtimeNanos();
                     int used = tsdf.integrate(sample.depth, sample.conf, sample.dense, DENSE_WEIGHT, sample.w, sample.h, sample.fx, sample.fy, sample.cx,
                         sample.cy, sample.t, sample.q, DEPTH_MIN_CONFIDENCE, DepthFusion.MAX_DEPTH);
@@ -1355,6 +1483,8 @@ public final class MainActivity extends Activity {
             }
         }
         boolean used = tsdf.calibration.addFrame(tofM, arM, nr);
+        RawScan.Writer rw = raw;
+        if (rw != null && nr > 0) rw.calibration(tofM, arM, nr);
         if (nr >= 8 && (calibFrames++ % 5) == 0) {
             Arrays.sort(frameRatios, 0, nr);
             Log.i(TAG, "DEPTHDIAG tof/ar used=" + used + " n=" + nr + " p25=" + frameRatios[nr / 4] + " med=" + frameRatios[nr / 2] + " p75=" + frameRatios[nr * 3 / 4]
@@ -1384,10 +1514,16 @@ public final class MainActivity extends Activity {
                 if (highQuality) progress(id, 50, "Удаление шума");
                 m = DepthFusion.clean(m, highQuality ? 300: 40, highQuality ? .03f: 0);
                 if (scanId != id) return;
+                float[] meshValues = m.data;
+                if (highQuality && neuralAssist && meshValues.length > 0) {
+                    progress(id, 55, "Уточнение глубины нейросетью");
+                    meshValues = assistMesh(id, meshValues, map.snapshot());
+                    if (scanId != id) return;
+                }
                 if (highQuality && m.data.length == 0) throw new IllegalStateException("нет данных глубины. Во время скана плавно двигай телефон вокруг объекта");
                 Log.i(TAG, "Depth mesh faces=" + m.data.length / 12 + " blocks=" + tsdf.blocks() + " frames=" + tsdf.frames()
                     + " tofScale=" + tsdf.calibration.scale() + " tofSamples=" + tsdf.calibration.samples() + " final=" + highQuality);
-                MeshData made = new MeshData(id, frames, m.data, highQuality ? null: m.coverage, highQuality);
+                MeshData made = new MeshData(id, frames, meshValues, highQuality ? null: m.coverage, highQuality);
                 if (m.data.length > 0 || highQuality) {
                     meshData = made;
                     if (highQuality) ui.post(() -> {
@@ -1551,7 +1687,10 @@ public final class MainActivity extends Activity {
         }
         synchronized (pairing) {
             if (scanning && scanId == id && photos.needed(t, q, ts)) {
-                photos.add(new PhotoMesh.Frame(ts, t, q, f[0] * sx, f[1] * sy, (pp[0]+.5f)*sx-.5f, (pp[1]+.5f)*sy-.5f, rgb));
+                PhotoMesh.Frame shot = new PhotoMesh.Frame(ts, t, q, f[0] * sx, f[1] * sy, (pp[0]+.5f)*sx-.5f, (pp[1]+.5f)*sy-.5f, rgb);
+                photos.add(shot);
+                RawScan.Writer w = raw;
+                if (w != null) w.photo(shot);
                 if (cpu) photoCpu++;
                 else photoGpu++;
                 photoState = "RGB: " + photos.size();
@@ -1901,7 +2040,8 @@ public final class MainActivity extends Activity {
         imu.stop();
         requested = false;
         generation++;
-        finishScan();
+        // a replay keeps reading in the background; the scan ends when the file is done.
+        if (!replaying) finishScan();
         ui.removeCallbacks(refresh);
         if (glResumed) {
             gl.onPause();
@@ -1965,6 +2105,7 @@ public final class MainActivity extends Activity {
         super.onPause();
     }
     @Override protected void onDestroy() {
+        closeRaw();
         ui.removeCallbacks(refresh);
         fusion.shutdownNow();
         meshWorker.shutdownNow();
