@@ -56,10 +56,14 @@ class Net:
         self.input = self.session.get_inputs()[0]
         shape = self.input.shape
         fixed = all(isinstance(s, int) for s in shape[2:])
-        self.size = (shape[3], shape[2]) if fixed else size
+        self.size = (shape[3], shape[2]) if fixed else None
+        self.width = size[0]
 
     def __call__(self, rgb):
-        img = Image.fromarray(rgb).resize(self.size, Image.BICUBIC)
+        h, w = rgb.shape[:2]
+        # keep the image's aspect ratio (sides multiples of 14 for the ViT patches)
+        size = self.size or (self.width, max(14, round(self.width * h / w / 14) * 14))
+        img = Image.fromarray(rgb).resize(size, Image.BICUBIC)
         x = ((np.asarray(img, np.float32) / 255 - MEAN) / STD).transpose(2, 0, 1)[None]
         out = self.session.run(None, {self.input.name: x})[0]
         return np.squeeze(out).astype(np.float32)

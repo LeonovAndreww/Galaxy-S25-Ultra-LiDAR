@@ -1,0 +1,184 @@
+"""Bake a texture atlas for a mesh from the photos of a raw scan.
+
+    python tools/texture.py scan.s25raw mesh.ply out_prefix [--faces 150000] [--size 4096] [--photos 160]
+
+Writes out_prefix.obj / .mtl / .png (UV atlas) and out_prefix_atlas.ply-free preview data.
+"""
+import io
+import sys
+import time
+from dataclasses import replace
+
+import numpy as np
+import open3d as o3d
+from PIL import Image
+
+import s25raw
+from reconstruct import CROP, extrinsic
+
+
+def option(name, default):
+    return type(default)(sys.argv[sys.argv.index(name) + 1]) if name in sys.argv else default
+
+
+def sharpness(rgb):
+    g = rgb.mean(2)
+    return float(np.var(g[1:-1, 2:] + g[1:-1, :-2] + g[2:, 1:-1] + g[:-2, 1:-1] - 4 * g[1:-1, 1:-1]))
+
+
+def pick(photos, images, count):
+    """sharp photos spread over the camera path"""
+    score = np.array([sharpness(i) for i in images])
+    pos = np.array([p.t for p in photos])
+    chosen = []
+    for i in np.argsort(-score):
+        if len(chosen) >= count:
+            break
+        if all(np.linalg.norm(pos[i] - pos[j]) > 0.04 for j in chosen):
+            chosen.append(i)
+    return sorted(chosen)
+
+
+def bake(v, tri, uv, photos, images, size):
+    """one best photo per face (no averaging, so detail stays sharp); atlas size x size"""
+    from compare_depth import rotation
+    h, w = images[0].shape[:2]
+    a, b, c = v[tri[:, 0]], v[tri[:, 1]], v[tri[:, 2]]
+    cen = (a + b + c) / 3
+    nrm = np.cross(b - a, c - a)
+    nrm /= np.linalg.norm(nrm, axis=1, keepdims=True) + 1e-12
+    scene = o3d.t.geometry.RaycastingScene()
+    scene.add_triangles(o3d.core.Tensor(v.astype(np.float32)), o3d.core.Tensor(tri.astype(np.uint32)))
+    sharp = np.array([sharpness(i) for i in images])
+    sharp = np.sqrt(sharp / np.median(sharp))
+    best = np.full(len(tri), -1)
+    score = np.zeros(len(tri))
+    for k, p in enumerate(photos):
+        cam = (cen - p.t) @ rotation(p.q)
+        z = -cam[:, 2]
+        ok = z > 0.08
+        u = p.fx * cam[:, 0] / np.where(ok, z, 1) + p.cx
+        y = -p.fy * cam[:, 1] / np.where(ok, z, 1) + p.cy
+        margin = 6
+        ok &= (u > margin) & (u < w - margin) & (y > margin) & (y < h - margin)
+        i = np.nonzero(ok)[0]
+        if not len(i):
+            continue
+        d = cen[i] - p.t
+        dist = np.linalg.norm(d, axis=1)
+        facing = -np.sum(nrm[i] * d, 1) / dist
+        facing = np.abs(facing)  # poisson normals may be flipped
+        rays = np.concatenate([np.repeat(p.t[None], len(i), 0), d / dist[:, None]], 1).astype(np.float32)
+        hit = scene.cast_rays(o3d.core.Tensor(rays))
+        vis = (hit["t_hit"].numpy() > dist - 0.004) | (hit["primitive_ids"].numpy() == i)
+        edge = np.minimum(np.minimum(u[i], w - u[i]), np.minimum(y[i], h - y[i]))
+        s = vis * facing ** 2 / np.maximum(dist, 0.15) ** 2 * sharp[k] * np.clip(edge / 40, 0.3, 1)
+        s[facing < 0.25] = 0
+        up = s > score[i]
+        score[i[up]] = s[up]
+        best[i[up]] = k
+    tex = np.zeros((size, size, 3), np.uint8)
+    filled = np.zeros((size, size), bool)
+    P = uv * size  # (F,3,2), v down later
+    for f in np.nonzero(best >= 0)[0]:
+        p = photos[best[f]]
+        img = images[best[f]]
+        t0, t1, t2 = P[f]
+        x0, y0 = np.floor(np.min(P[f], 0)).astype(int)
+        x1, y1 = np.ceil(np.max(P[f], 0)).astype(int)
+        xs, ys = np.meshgrid(np.arange(max(x0, 0), min(x1 + 1, size)), np.arange(max(y0, 0), min(y1 + 1, size)))
+        px, py = xs.ravel() + 0.5, ys.ravel() + 0.5
+        den = (t1[1] - t2[1]) * (t0[0] - t2[0]) + (t2[0] - t1[0]) * (t0[1] - t2[1])
+        if abs(den) < 1e-12:
+            continue
+        l0 = ((t1[1] - t2[1]) * (px - t2[0]) + (t2[0] - t1[0]) * (py - t2[1])) / den
+        l1 = ((t2[1] - t0[1]) * (px - t2[0]) + (t0[0] - t2[0]) * (py - t2[1])) / den
+        l2 = 1 - l0 - l1
+        eps = 1.0 / max(1.0, abs(den)) ** 0.5  # about one texel of slack: no cracks between faces
+        inside = (l0 >= -eps) & (l1 >= -eps) & (l2 >= -eps)
+        if not inside.any():
+            continue
+        l0, l1, l2 = l0[inside], l1[inside], l2[inside]
+        X = l0[:, None] * a[f] + l1[:, None] * b[f] + l2[:, None] * c[f]
+        cam = (X - p.t) @ rotation(p.q)
+        z = -cam[:, 2]
+        u = np.clip(p.fx * cam[:, 0] / z + p.cx - 0.5, 0, w - 1.001)
+        yy = np.clip(-p.fy * cam[:, 1] / z + p.cy - 0.5, 0, h - 1.001)
+        iu, iv = u.astype(int), yy.astype(int)
+        fu, fv = (u - iu)[:, None], (yy - iv)[:, None]
+        col = (img[iv, iu] * (1 - fu) * (1 - fv) + img[iv, iu + 1] * fu * (1 - fv)
+               + img[iv + 1, iu] * (1 - fu) * fv + img[iv + 1, iu + 1] * fu * fv)
+        tx, ty = xs.ravel()[inside], ys.ravel()[inside]
+        tex[size - 1 - ty, tx] = col.astype(np.uint8)  # OBJ v axis points up
+        filled[size - 1 - ty, tx] = True
+    # grow charts a few texels so filtering does not pull in black
+    for _ in range(4):
+        pad = np.pad(tex, ((1, 1), (1, 1), (0, 0)))
+        fp = np.pad(filled, 1)
+        acc = np.zeros(tex.shape, np.float32)
+        cnt = np.zeros(filled.shape, np.float32)
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                m = fp[1 + dy:size + 1 + dy, 1 + dx:size + 1 + dx]
+                acc += pad[1 + dy:size + 1 + dy, 1 + dx:size + 1 + dx] * m[..., None]
+                cnt += m
+        grow = ~filled & (cnt > 0)
+        tex[grow] = (acc[grow] / cnt[grow][:, None]).astype(np.uint8)
+        filled |= grow
+    return tex, best
+
+
+def main():
+    src, mesh_path, out = sys.argv[1:4]
+    faces, size, count = option("--faces", 150000), option("--size", 4096), option("--photos", 160)
+    t0 = time.time()
+    scan = s25raw.load(src)
+    photos = [replace(p, cy=p.cy - CROP) for p in scan.photos]
+    images = [np.asarray(Image.open(io.BytesIO(p.jpeg)).convert("RGB"))[CROP:384 - CROP] for p in scan.photos]
+    idx = pick(photos, images, count)
+    mesh = o3d.io.read_triangle_mesh(mesh_path)
+    if len(mesh.triangles) > faces:
+        mesh = mesh.simplify_quadric_decimation(faces)
+    # UV unwrapping needs a manifold mesh
+    mesh.remove_duplicated_vertices()
+    mesh.remove_duplicated_triangles()
+    mesh.remove_degenerate_triangles()
+    for _ in range(3):
+        mesh.remove_non_manifold_edges()
+        bad = np.asarray(mesh.get_non_manifold_vertices())
+        if len(bad) == 0:
+            break
+        mesh.remove_vertices_by_index(bad)
+    mesh.remove_unreferenced_vertices()
+    mesh.compute_vertex_normals()
+    print(f"mesh {len(mesh.triangles)} faces, {len(idx)} photos ({time.time() - t0:.0f}s)", flush=True)
+    import xatlas
+    v = np.asarray(mesh.vertices, np.float32)
+    f = np.asarray(mesh.triangles, np.uint32)
+    vmap, faces_uv, uvs = xatlas.parametrize(v, f)
+    # re-index the mesh by the atlas so every vertex has one uv
+    mesh = o3d.geometry.TriangleMesh(o3d.utility.Vector3dVector(v[vmap].astype(np.float64)),
+                                     o3d.utility.Vector3iVector(faces_uv.astype(np.int32)))
+    mesh.compute_vertex_normals()
+    print(f"uv atlas done ({time.time() - t0:.0f}s)", flush=True)
+    h, w = images[0].shape[:2]
+    v = np.asarray(mesh.vertices)
+    tri = np.asarray(mesh.triangles)
+    uv = uvs[faces_uv]  # (F,3,2)
+    tex, best = bake(v, tri, uv, [photos[i] for i in idx], [images[i] for i in idx], size)
+    print(f"baked: {np.mean(best >= 0) * 100:.0f}% of faces textured ({time.time() - t0:.0f}s)", flush=True)
+    Image.fromarray(tex).save(out + ".png")
+    name = out.replace("\\", "/").split("/")[-1]
+    with open(out + ".mtl", "w") as m:
+        m.write(f"newmtl photo\nKa 1 1 1\nKd 1 1 1\nillum 1\nmap_Kd {name}.png\n")
+    with open(out + ".obj", "w") as o:
+        o.write(f"mtllib {name}.mtl\nusemtl photo\n")
+        o.write("".join(f"v {a:.5f} {b:.5f} {c:.5f}\n" for a, b, c in v))
+        o.write("".join(f"vt {a:.5f} {b:.5f}\n" for a, b in uvs))
+        o.write("".join(f"f {a+1}/{a+1} {b+1}/{b+1} {c+1}/{c+1}\n" for a, b, c in tri))
+    np.savez_compressed(out + "_mesh.npz", pos=v.astype(np.float32), uv=uvs.astype(np.float32), idx=tri.astype(np.uint32))
+    print(f"wrote {out}.obj/.png ({time.time() - t0:.0f}s)")
+
+
+if __name__ == "__main__":
+    main()
