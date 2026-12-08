@@ -1,0 +1,134 @@
+"""Reader for .s25raw files written by the app (RawScan.java)."""
+from __future__ import annotations
+import gzip, struct, sys
+from dataclasses import dataclass, field
+import numpy as np
+
+
+@dataclass
+class Tof:
+    ts: int
+    t: np.ndarray
+    q: np.ndarray  # x, y, z, w
+    near: int
+    limit: int
+    angle: float
+    fast: bool
+    mm: np.ndarray  # 64 zones, zone order as DepthFrame.index
+    flags: np.ndarray
+
+
+@dataclass
+class Depth:
+    ts: int
+    w: int
+    h: int
+    fx: float
+    fy: float
+    cx: float
+    cy: float
+    t: np.ndarray
+    q: np.ndarray
+    depth: np.ndarray  # uint16 mm, h x w
+    conf: np.ndarray  # uint8, h x w
+    dense: np.ndarray | None
+
+
+@dataclass
+class Photo:
+    ts: int
+    t: np.ndarray
+    q: np.ndarray
+    fx: float
+    fy: float
+    cx: float
+    cy: float
+    jpeg: bytes
+
+
+@dataclass
+class Scan:
+    flags: int
+    fov: float
+    started: int
+    tof: list = field(default_factory=list)
+    calib: list = field(default_factory=list)
+    depth: list = field(default_factory=list)
+    photos: list = field(default_factory=list)
+
+    @property
+    def depth_mode(self):
+        return bool(self.flags & 1)
+
+
+class _Reader:
+    def __init__(self, f):
+        self.f = f
+
+    def take(self, n):
+        b = self.f.read(n)
+        if len(b) != n:
+            raise EOFError
+        return b
+
+    def unpack(self, fmt):
+        return struct.unpack(">" + fmt, self.take(struct.calcsize(">" + fmt)))
+
+
+def load(path):
+    with gzip.open(path, "rb") as f:
+        r = _Reader(f)
+        magic = r.take(r.unpack("H")[0]).decode()
+        if magic != "S25RAW":
+            raise ValueError("not a raw scan")
+        version, flags, fov, started = r.unpack("iifq")
+        if version != 1:
+            raise ValueError(f"unsupported version {version}")
+        scan = Scan(flags, fov, started)
+        try:
+            while True:
+                tag = r.take(1)
+                if tag == b"E":
+                    break
+                if tag == b"T":
+                    ts, = r.unpack("q")
+                    v = r.unpack("7f")
+                    near, limit, angle, fast = r.unpack("iif?")
+                    z = np.frombuffer(r.take(64 * 3), dtype=np.dtype([("mm", ">u2"), ("fl", "i1")]))
+                    scan.tof.append(Tof(ts, np.array(v[:3]), np.array(v[3:]), near, limit, angle, fast,
+                                        z["mm"].astype(np.int32), z["fl"].astype(np.int32)))
+                elif tag == b"C":
+                    n, = r.unpack("i")
+                    a = np.array(r.unpack(f"{n}f")); b = np.array(r.unpack(f"{n}f"))
+                    scan.calib.append((a, b))
+                elif tag == b"D":
+                    ts, w, h, fx, fy, cx, cy = r.unpack("qii4f")
+                    v = r.unpack("7f")
+                    d = np.frombuffer(r.take(w * h * 2), ">u2").reshape(h, w).astype(np.uint16)
+                    c = np.frombuffer(r.take(w * h), np.uint8).reshape(h, w)
+                    dense = None
+                    if r.unpack("?")[0]:
+                        dense = np.frombuffer(r.take(w * h * 2), ">u2").reshape(h, w).astype(np.uint16)
+                    scan.depth.append(Depth(ts, w, h, fx, fy, cx, cy, np.array(v[:3]), np.array(v[3:]), d, c, dense))
+                elif tag == b"P":
+                    ts, = r.unpack("q")
+                    v = r.unpack("7f")
+                    fx, fy, cx, cy, n = r.unpack("4fi")
+                    scan.photos.append(Photo(ts, np.array(v[:3]), np.array(v[3:]), fx, fy, cx, cy, r.take(n)))
+                else:
+                    raise ValueError(f"bad record {tag!r}")
+        except EOFError:
+            pass  # recording interrupted: keep complete records
+        return scan
+
+
+if __name__ == "__main__":
+    s = load(sys.argv[1])
+    print(f"depth mode={s.depth_mode} fov={s.fov:.1f} tof={len(s.tof)} calib={len(s.calib)} depth={len(s.depth)} photos={len(s.photos)}")
+    if s.depth:
+        valid = np.mean([np.mean(d.depth & 0x1FFF > 0) for d in s.depth])
+        conf = np.mean([np.mean(d.conf[d.depth > 0]) if (d.depth > 0).any() else 0 for d in s.depth])
+        dense = np.mean([np.mean(d.dense > 0) for d in s.depth if d.dense is not None]) if s.depth[0].dense is not None else 0
+        print(f"depth {s.depth[0].w}x{s.depth[0].h}: raw valid {valid:.1%}, mean conf {conf:.0f}, dense valid {dense:.1%}")
+        path = np.array([d.t for d in s.depth])
+        print(f"camera travel {np.sum(np.linalg.norm(np.diff(path, axis=0), axis=1)) * 1000:.0f} mm")
