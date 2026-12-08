@@ -1842,10 +1842,10 @@ public final class MainActivity extends Activity {
                 boolean color = photo != null && photo.textured > 0;
                 if (color) {
                     outputPng(name + ".png", photo.pixels);
-                    output(name + ".mtl", "text/plain", w -> PhotoMesh.mtl(w, name + ".png"));
-                    output(name + ".obj", "text/plain", w -> PhotoMesh.obj(w, m.data, photo, name + ".mtl"));
+                    output(name + ".mtl", "application/octet-stream", w -> PhotoMesh.mtl(w, name + ".png"));
+                    output(name + ".obj", "application/octet-stream", w -> PhotoMesh.obj(w, m.data, photo, name + ".mtl"));
                 }
-                else output(name + ".obj", "text/plain", w -> MeshExport.obj(w, m.data));
+                else output(name + ".obj", "application/octet-stream", w -> MeshExport.obj(w, m.data));
                 ui.post(() -> Toast.makeText(this, color ? "PLY и текстурированный OBJ сохранены в Загрузки":
                     "PLY и OBJ сохранены в Загрузки", Toast.LENGTH_LONG).show());
             }
