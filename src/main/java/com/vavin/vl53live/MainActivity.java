@@ -41,6 +41,7 @@ public final class MainActivity extends Activity {
     private volatile RawScan.Writer raw;
     private java.io.File replayFile;
     private volatile boolean replaying;
+    private long finishedAt;
     private boolean replayStarted;
     private volatile int replayPercent;
     static final RawScan.PhotoCodec JPEG=new RawScan.PhotoCodec(){
@@ -601,8 +602,12 @@ public final class MainActivity extends Activity {
         processingPanel.setVisibility(View.GONE);footer.addView(processingPanel,new LinearLayout.LayoutParams(-1,-2));
         footer.addView(actions, new LinearLayout.LayoutParams(- 1, - 2));
         start = button(actions, "Начать сканирование",() -> {
-            if (scanning) requestFinishScan();
-            else beginScan();
+            if (scanning) {
+                requestFinishScan();
+                finishedAt = SystemClock.elapsedRealtime();
+            }
+            // a second tap on "finish" must not start a new scan over the finished one.
+            else if (!scanComplete && SystemClock.elapsedRealtime() - finishedAt > 2000) beginScan();
         }
         );
         afButton = button(actions, "AF",() -> retryAf(false));
