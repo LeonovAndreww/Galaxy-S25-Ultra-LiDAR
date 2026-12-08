@@ -413,8 +413,24 @@ public final class SurfaceRegression {
         for(int i=0;i<layers.data.length;i+=12)
             require(Math.abs(layers.data[i+2]-layers.data[i+6])<.001f&&Math.abs(layers.data[i+2]-layers.data[i+10])<.001f,"no triangles across depth step");
     }
+    private static void poseRelocalization(){
+        PoseGate g=new PoseGate();
+        float[] q={0,0,0,1};long ts=0,step=33_000_000L;
+        for(int i=0;i<10;i++)g.accept(ts+=step,new float[]{i*.001f,0,0},q);
+        require(g.accept(ts+=step,new float[]{.011f,0,0},q),"steady motion is accepted");
+        g.loss();
+        // ARCore relocalized half a metre away: the gate must not wait for a return forever.
+        float[] far={.5f,0,.3f};boolean accepted=false;int frames=0;
+        for(;frames<90&&!accepted;frames++)accepted=g.accept(ts+=step,far,q);
+        require(accepted,"relocalized stable pose must be accepted eventually");
+        require(frames*step>=PoseGate.RELOCALIZE_NS,"relocalized pose needs a sustained stable streak");
+        g.loss();
+        boolean early=false;
+        for(int i=0;i<6;i++)early|=g.accept(ts+=step,new float[]{-.5f,0,0},q);
+        require(!early,"a brief stable streak after loss is not enough");
+    }
     public static void main(String[] args) {
-        optics();extrinsics();persistentPlane();foreground();coverage();incremental();planarRescan();texture();meshUnify();coverageQuality();protectedMesh();internalHole();textureCompletion();detailAndSpikes();waveRegression();branchedHoles();retopology();edgeRefinement();neuralFusion();surfaceAtlas();
+        optics();extrinsics();persistentPlane();foreground();coverage();incremental();planarRescan();texture();meshUnify();coverageQuality();protectedMesh();internalHole();textureCompletion();detailAndSpikes();waveRegression();branchedHoles();retopology();edgeRefinement();neuralFusion();surfaceAtlas();poseRelocalization();
         System.out.println("Surface regression checks passed");
     }
 }

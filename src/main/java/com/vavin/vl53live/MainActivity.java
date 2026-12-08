@@ -79,6 +79,7 @@ public final class MainActivity extends Activity {
     private final PoseGate gate = new PoseGate();
     private volatile boolean overlaySafe;
     private volatile String poseQuality = "Стабилизация";
+    private TextView trackingHint;
     private volatile boolean afSwitching;
     private volatile boolean warmupStarted;
     private volatile int autoRetries;
@@ -89,6 +90,19 @@ public final class MainActivity extends Activity {
     private long lastIntegrated, stableSince;
     private volatile long scanStartCameraTs;
     private Anchor anchor;
+    // Последняя достоверная поза якоря. Если ARCore начал новую карту и не склеил её со
+    // старой, якорь остаётся PAUSED навсегда, хотя камера отслеживается. Тогда продолжаем
+    // скан от замороженной позы якоря: VIO непрерывен, а скачки ловят PoseGate и ScanMap.
+    private Pose anchorFrozen;
+    private boolean anchorFallback;
+    private Pose scanReference() {
+        if (anchor == null) return null;
+        if (anchor.getTrackingState() == TrackingState.TRACKING) {
+            anchorFrozen = anchor.getPose();
+            return anchorFrozen;
+        }
+        return anchor.getTrackingState() == TrackingState.STOPPED ? null: anchorFrozen;
+    }
     private long lastArFrame;
     private volatile int anchorScan = - 1;
     private boolean installRequested, glResumed;
@@ -366,6 +380,11 @@ public final class MainActivity extends Activity {
                 start.setText(scanning ? "Завершить сканирование": "Начать сканирование");
             }
             if (qualityLegend != null) qualityLegend.setVisibility(scanning ? View.VISIBLE: View.GONE);
+            if (trackingHint != null) {
+                String hint = scanning ? trackingHintText(): null;
+                trackingHint.setVisibility(hint == null ? View.GONE: View.VISIBLE);
+                if (hint != null) trackingHint.setText(hint);
+            }
             if (afButton != null) {
                 afButton.setVisibility(scanComplete ? View.GONE: View.VISIBLE);
                 afButton.setEnabled(!scanning && !afSwitching);
@@ -478,6 +497,10 @@ public final class MainActivity extends Activity {
         qualityLegend.setText(dots);
         qualityLegend.setGravity(Gravity.CENTER);
         qualityLegend.setVisibility(View.GONE);
+        trackingHint = label("", 13, 0xffffd54f);
+        trackingHint.setGravity(Gravity.CENTER);
+        trackingHint.setVisibility(View.GONE);
+        footer.addView(trackingHint, new LinearLayout.LayoutParams(-1, -2));
         footer.addView(qualityLegend, new LinearLayout.LayoutParams(- 1, dp(22)));
         if (neuralAssist) {
             neuralLabel = label(neuralState, 12, 0xffdddddd);
@@ -549,6 +572,16 @@ public final class MainActivity extends Activity {
         }
         orbitCenter=new float[]{(min[0]+max[0])*.5f,(min[1]+max[1])*.5f,(min[2]+max[2])*.5f};
         orbitSpan=Math.max(.10f,Math.max(max[0]-min[0],Math.max(max[1]-min[1],max[2]-min[2]))*.7f);
+    }
+    // объясняем пользователю, почему сетка скрыта и скан не пополняется.
+    private String trackingHintText() {
+        String t = tracking, q = poseQuality;
+        if (!"TRACKING".equals(t))
+            return "Трекинг потерян. Наведи камеру на уже отсканированную часть или на детали обстановки и держи телефон спокойно";
+        if (q.startsWith("Восстановление")) return "Позиция восстанавливается, держи телефон неподвижно";
+        if (q.startsWith("Двигай")) return "Двигай телефон медленнее";
+        if (q.startsWith("Скачок") || q.startsWith("Потеря")) return "Трекинг сбился, держи телефон неподвижно";
+        return null;
     }
     private TextView label(String t, int size, int color) {
         TextView v = new TextView(this);
@@ -1177,6 +1210,8 @@ public final class MainActivity extends Activity {
             if (anchorReset) {
                 if (anchor != null) anchor.detach();
                 anchor = null;
+                anchorFrozen = null;
+                anchorFallback = false;
                 anchorReset = false;
                 anchorScan = - 1;
             }
@@ -1198,8 +1233,24 @@ public final class MainActivity extends Activity {
             if (anchor == null || anchorScan != scanId) {
                 anchor = ar.createAnchor(Pose.makeTranslation(cp.getTranslation()));
                 anchorScan = scanId;
+                anchorFrozen = null;
+                anchorFallback = false;
             }
-            if (anchor.getTrackingState() != TrackingState.TRACKING) {
+            Pose reference = scanReference();
+            boolean fallback = anchor.getTrackingState() != TrackingState.TRACKING;
+            if (reference != null && fallback != anchorFallback) {
+                // смена опорной системы: начинаем стабилизацию заново, старые пары отбрасываем.
+                anchorFallback = fallback;
+                Log.i(TAG, fallback ? "Anchor paused, continuing from frozen anchor pose": "Anchor tracking restored");
+                lastPoseCheck = 0;
+                gate.loss();
+                poseEpoch++;
+                stableSince = 0;
+                poses.clear();
+                dropped += depths.size();
+                depths.clear();
+            }
+            if (reference == null) {
                 overlaySafe = false;
                 lastPoseCheck = 0;
                 tracking = "Ожидание якоря";
@@ -1211,7 +1262,7 @@ public final class MainActivity extends Activity {
                 depths.clear();
                 return;
             }
-            StampedPose p = new StampedPose(scanId, anchor.getPose().inverse().compose(cp));
+            StampedPose p = new StampedPose(scanId, reference.inverse().compose(cp));
             float ia = imu.rotationBetween(lastPoseCheck, ts);
             lastPoseCheck = ts;
             if (!gate.accept(ts, p.t, p.q, ia)) {
@@ -1241,10 +1292,10 @@ public final class MainActivity extends Activity {
         if (c.getTrackingState() != TrackingState.TRACKING) return;
         Pose relative;
         synchronized (pairing) {
-            if (anchor == null || anchorScan != id || anchor.getTrackingState() != TrackingState.TRACKING
-                || !poses.containsKey(ts)) return;
+            Pose reference = anchorScan == id ? scanReference(): null;
+            if (reference == null || !poses.containsKey(ts)) return;
             // RGB intrinsics belong to the unrotated physical image, not display coordinates.
-            relative = anchor.getPose().inverse().compose(c.getPose());
+            relative = reference.inverse().compose(c.getPose());
         }
         float[] t = relative.getTranslation(), q = relative.getRotationQuaternion();
         if (!photos.needed(t, q, ts) || ts - lastPhotoTry < 150_000_000L) return;
@@ -1503,9 +1554,10 @@ public final class MainActivity extends Activity {
             int id = scanId;
             if (mesh == null || mesh.scan != id || mesh.count == 0) return;
             synchronized (pairing) {
-                if (anchor == null || anchorScan != id || anchor.getTrackingState() != TrackingState.TRACKING) return;
+                Pose reference = anchorScan == id ? scanReference(): null;
+                if (reference == null) return;
                 // модель остаётся неподвижной в системе координат якоря.
-                anchor.getPose().toMatrix(model, 0);
+                reference.toMatrix(model, 0);
             }
             frame.getCamera().getViewMatrix(view, 0);
             frame.getCamera().getProjectionMatrix(projection, 0, .03f, 8f);
@@ -1644,6 +1696,8 @@ public final class MainActivity extends Activity {
                     anchor.detach();
                     anchor = null;
                 }
+                anchorFrozen = null;
+                anchorFallback = false;
                 if (arResumed && ar != null) ar.pause();
             }
             catch (Exception e) {
