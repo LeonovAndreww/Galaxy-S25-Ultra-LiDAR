@@ -643,8 +643,21 @@ public final class SurfaceRegression {
         },codec);
         require(partial[0]==3,"truncated file keeps complete records: "+partial[0]);
     }
+    private static void photoBands(){
+        int W=PhotoMesh.W,H=PhotoMesh.H;int[] rgb=new int[W*H];java.util.Random r=new java.util.Random(3);
+        for(int y=48;y<336;y++)for(int x=0;x<W;x++)rgb[y*W+x]=0xff000000|r.nextInt(0xffffff);
+        for(int y=0;y<48;y++)System.arraycopy(rgb,48*W,rgb,y*W,W);
+        for(int y=336;y<H;y++)System.arraycopy(rgb,335*W,rgb,y*W,W);
+        int[] b=PhotoMesh.validRows(rgb);
+        require(b[0]==48&&b[1]==336,"smeared letterbox rows found: "+b[0]+".."+b[1]);
+        java.util.Arrays.fill(rgb,0xff808080);
+        b=PhotoMesh.validRows(rgb);
+        require(b[0]<=H/3&&b[1]>=H*2/3,"a flat photo keeps at least its middle third");
+        PhotoMesh.Frame f=new PhotoMesh.Frame(1,new float[]{0,0,0},new float[]{0,0,0,1},300,300,256,192,rgb);
+        require(f.top==b[0]&&f.bottom==b[1],"frame stores the band");
+    }
     public static void main(String[] args) {
-        optics();extrinsics();persistentPlane();foreground();coverage();incremental();planarRescan();texture();meshUnify();coverageQuality();protectedMesh();internalHole();textureCompletion();detailAndSpikes();waveRegression();branchedHoles();retopology();edgeRefinement();neuralFusion();surfaceAtlas();poseRelocalization();depthFusion();thinPlate();
+        optics();extrinsics();persistentPlane();foreground();coverage();incremental();planarRescan();texture();meshUnify();coverageQuality();protectedMesh();internalHole();textureCompletion();detailAndSpikes();waveRegression();branchedHoles();retopology();edgeRefinement();neuralFusion();surfaceAtlas();poseRelocalization();depthFusion();thinPlate();photoBands();
         try{rawScanRoundTrip();}catch(Exception e){throw new AssertionError("raw scan",e);}
         System.out.println("Surface regression checks passed");
     }

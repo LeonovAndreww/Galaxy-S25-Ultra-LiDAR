@@ -24,10 +24,14 @@ final class PhotoMesh {
             this.cy = cy;
             this.rgb = rgb;
             this.sharpness=sharpness(rgb);
+            int[] band=validRows(rgb);top=band[0];bottom=band[1];
         }
+        /** rows [top,bottom) hold real image; outside them the GPU copy repeats the edge row
+         *  (the 16:9 camera texture does not cover the 4:3 image frame). */
+        final int top,bottom;
         float[] unproject(float x,float y,float depth){return ScanMap.transform(new float[]{(x-cx)*depth/fx,-(y-cy)*depth/fy,-depth},t,q);}
         boolean project(float x,float y,float z,float[] out) {
-            return projectUnclipped(x,y,z,out) && out[0]>=0 && out[0]<W-1 && out[1]>=0 && out[1]<H-1;
+            return projectUnclipped(x,y,z,out) && out[0]>=0 && out[0]<W-1 && out[1]>=top && out[1]<bottom-1;
         }
         boolean projectUnclipped(float x, float y, float z, float[] out) {
             // переносим точку из координат якоря в камеру и применяем перспективную проекцию.
@@ -40,6 +44,20 @@ final class PhotoMesh {
             out[2] = zz;
             return Float.isFinite(out[0]+out[1]+out[2]);
         }
+    }
+    /** finds leading and trailing rows that only repeat their neighbour. */
+    static int[] validRows(int[] rgb){
+        int top=0,bottom=H;
+        while(top<H/3&&sameRow(rgb,top,top+1))top++;
+        while(bottom>H*2/3&&sameRow(rgb,bottom-1,bottom-2))bottom--;
+        // the last repeated row is still a real edge row of the image
+        return new int[]{top,bottom};
+    }
+    private static boolean sameRow(int[] rgb,int a,int b){
+        long diff=0;
+        for(int x=0;x<W;x++){int p=rgb[a*W+x],q=rgb[b*W+x];
+            diff+=Math.abs(((p>>16)&255)-((q>>16)&255))+Math.abs(((p>>8)&255)-((q>>8)&255))+Math.abs((p&255)-(q&255));}
+        return diff<=W*3/2;
     }
     private final ArrayList<Frame> frames = new ArrayList<> ();
     private int capacity=MAX;
@@ -205,7 +223,7 @@ final class PhotoMesh {
         for(float[] w:SAMPLES) {
             point(p,a,b,c,w[1],w[2]);
             if(!visible(fr,depth,p,proj)) continue;
-            float edge=Math.min(Math.min(proj[0],W-1-proj[0]),Math.min(proj[1],H-1-proj[1]));
+            float edge=Math.min(Math.min(proj[0],W-1-proj[0]),Math.min(proj[1]-fr.top,fr.bottom-1-proj[1]));
             sum+=Math.min(1,edge/24f);seen++;
         }
         if(seen<3) return 0;
