@@ -13,6 +13,12 @@ import java.util.HashMap;
  * (KinectFusion-style). The surface is the zero level set, extracted with marching tetrahedra
  * into the app's triangle-soup format (x,y,z,1 per vertex).
  *
+ * The field is directional (after Splietker & Behnke, "Directional TSDF", 2019): every voxel
+ * keeps up to six fields, one per axis direction, and a measurement updates the fields whose
+ * direction matches its surface normal. The two sides of a thin object (a laptop lid, a plate)
+ * live in opposite fields and no longer cancel out within one voxel. Fields are allocated per
+ * block on demand and stored as 16-bit values.
+ *
  * Coordinates: the depth camera follows the ARCore camera convention (X right in the
  * unrotated sensor image, Y up, looking along -Z). Poses map camera to scan coordinates.
  */
@@ -21,15 +27,22 @@ final class DepthFusion {
     static final float MIN_DEPTH = .12f, MAX_DEPTH = 1.2f;
     private static final float MAX_WEIGHT = 48;
     private static final int MAX_BLOCKS = 60_000;
+    /** one channel is 2 KB; about 220 MB in all keeps a room-sized scan inside the large heap */
+    private static final int MAX_CHANNELS = 110_000;
     private static final int[][] TETS = {{0,1,3,7},{0,3,2,7},{0,2,6,7},{0,6,4,7},{0,4,5,7},{0,5,1,7}};
+
+    static final float[][] AXES = {{1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1}};
+    private static final float SDF_SCALE = 30000, WEIGHT_SCALE = 256;
+    /** minimum alignment of a measured normal with a field direction to update that field */
+    private static final float CHANNEL_MIN = .3f;
 
     static final class Block {
         final int bx, by, bz;
-        final float[] sdf = new float[B3], weight = new float[B3];
+        final short[][] sdf = new short[6][], weight = new short[6][];
         Block(int x, int y, int z) {
             bx = x; by = y; bz = z;
-            Arrays.fill(sdf, 1);
         }
+        boolean has(int c) { return sdf[c] != null; }
     }
 
     /** Scale correction from ToF: median of tof/arcore range ratios over a sliding window. */
@@ -72,7 +85,7 @@ final class DepthFusion {
     final float voxel, trunc;
     private final HashMap<Long, Block> blocks = new HashMap<>();
     final Calibration calibration = new Calibration();
-    private int frames, version;
+    private int frames, version, channels;
     private Block cache;
 
     DepthFusion(float voxelMeters) {
@@ -98,11 +111,22 @@ final class DepthFusion {
     synchronized void clear() {
         blocks.clear();
         cache = null;
+        channels = 0;
         frames = 0;
         version++;
         calibration.clear();
     }
     synchronized int blocks() { return blocks.size(); }
+    synchronized int channels() { return channels; }
+    private boolean ensure(Block b, int c) {
+        if (b.sdf[c] != null) return true;
+        if (channels >= MAX_CHANNELS) return false;
+        b.sdf[c] = new short[B3];
+        Arrays.fill(b.sdf[c], (short) SDF_SCALE);
+        b.weight[c] = new short[B3];
+        channels++;
+        return true;
+    }
     synchronized int frames() { return frames; }
     synchronized int version() { return version; }
 
@@ -121,18 +145,19 @@ final class DepthFusion {
                                float fy, float cx, float cy, float[] t, float[] q, int minConfidence, float maxDepth) {
         float scale = calibration.scale();
         float[][] r = rotation(q);
-        int used = 0;
+        // pass 1: chosen depth (metres along the axis) and weight factor per pixel
+        float[] depth = new float[w * h], factor = new float[w * h];
         for (int v = 0; v < h; v++) for (int u = 0; u < w; u++) {
             int i = v * w + u;
             int dm = depthMm[i] & 0xffff;
             int conf = confidence == null ? 255: confidence[i] & 0xff;
             short[] source = depthMm;
-            float factor = 1;
+            float f = 1;
             if (dm == 0 || conf < minConfidence) {
                 if (dense == null || denseWeight <= 0) continue;
                 dm = dense[i] & 0xffff;
                 source = dense;
-                factor = denseWeight;
+                f = denseWeight;
                 conf = 255;
             }
             if (dm == 0) continue;
@@ -140,6 +165,15 @@ final class DepthFusion {
             if (d < MIN_DEPTH || d > maxDepth) continue;
             // reject depth discontinuities: flying pixels between foreground and background.
             if (edge(source, w, h, u, v, dm)) continue;
+            depth[i] = d;
+            factor[i] = f * (conf / 255f);
+        }
+        int used = 0;
+        float[] cw = new float[6];
+        for (int v = 0; v < h; v++) for (int u = 0; u < w; u++) {
+            int i = v * w + u;
+            float d = depth[i];
+            if (d == 0) continue;
             float xc = (u + .5f - cx) / fx, yc = -(v + .5f - cy) / fy;
             float len = (float) Math.sqrt(xc * xc + yc * yc + 1);
             // unit ray in camera space, then world
@@ -147,9 +181,26 @@ final class DepthFusion {
             float wx = r[0][0] * rx + r[0][1] * ry + r[0][2] * rz;
             float wy = r[1][0] * rx + r[1][1] * ry + r[1][2] * rz;
             float wz = r[2][0] * rx + r[2][1] * ry + r[2][2] * rz;
+            // surface normal from neighbouring depth, facing the camera; the ray if unknown.
+            float[] n = normal(depth, w, h, u, v, fx, fy, cx, cy);
+            float nx, ny, nz;
+            if (n != null) {
+                nx = r[0][0] * n[0] + r[0][1] * n[1] + r[0][2] * n[2];
+                ny = r[1][0] * n[0] + r[1][1] * n[1] + r[1][2] * n[2];
+                nz = r[2][0] * n[0] + r[2][1] * n[1] + r[2][2] * n[2];
+            } else {
+                nx = -wx; ny = -wy; nz = -wz;
+            }
+            int channels = 0;
+            for (int c = 0; c < 6; c++) {
+                float a = nx * AXES[c][0] + ny * AXES[c][1] + nz * AXES[c][2];
+                cw[c] = a > CHANNEL_MIN ? a: 0;
+                if (cw[c] > 0) channels++;
+            }
+            if (channels == 0) continue;
             float range = d * len;
             // measurement weight: confidence and the quadratic growth of stereo depth noise.
-            float weight = factor * (conf / 255f) * Math.min(1, .25f / (d * d));
+            float weight = factor[i] * Math.min(1, .25f / (d * d));
             float step = voxel * .5f;
             for (float s = range - trunc; s <= range + trunc; s += step) {
                 if (s <= 0) continue;
@@ -159,16 +210,38 @@ final class DepthFusion {
                 if (b == null) continue;
                 int k = ((iz & 7) * B + (iy & 7)) * B + (ix & 7);
                 float sdf = ScanMap.clamp((range - s) / trunc, -1, 1);
-                // behind the surface only a short band is trusted (occluded space is unknown).
-                if (sdf < -1 + 1e-4f && b.weight[k] > 0) continue;
-                float w0 = b.weight[k], w1 = Math.min(MAX_WEIGHT, w0 + weight);
-                b.sdf[k] = (b.sdf[k] * w0 + sdf * weight) / (w0 + weight);
-                b.weight[k] = w1;
+                for (int c = 0; c < 6; c++) {
+                    if (cw[c] == 0) continue;
+                    if (!ensure(b, c)) continue;
+                    float w0 = b.weight[c][k] / WEIGHT_SCALE;
+                    // behind the surface only a short band is trusted (occluded space is unknown).
+                    if (sdf < -1 + 1e-4f && w0 > 0) continue;
+                    float wi = weight * cw[c];
+                    float old = b.sdf[c][k] / SDF_SCALE;
+                    b.sdf[c][k] = (short) Math.round((old * w0 + sdf * wi) / (w0 + wi) * SDF_SCALE);
+                    b.weight[c][k] = (short) Math.round(Math.min(MAX_WEIGHT, w0 + wi) * WEIGHT_SCALE);
+                }
             }
             used++;
         }
         if (used > 0) { frames++; version++; }
         return used;
+    }
+    /** Camera-space unit normal at a pixel from its neighbours' depth, oriented towards the camera. */
+    private static float[] normal(float[] depth, int w, int h, int u, int v, float fx, float fy, float cx, float cy) {
+        int u2 = u + 1 < w && depth[v * w + u + 1] > 0 ? u + 1: u - 1 >= 0 && depth[v * w + u - 1] > 0 ? u - 1: -1;
+        int v2 = v + 1 < h && depth[(v + 1) * w + u] > 0 ? v + 1: v - 1 >= 0 && depth[(v - 1) * w + u] > 0 ? v - 1: -1;
+        if (u2 < 0 || v2 < 0) return null;
+        float[] p = point(depth[v * w + u], u, v, fx, fy, cx, cy);
+        float[] a = point(depth[v * w + u2], u2, v, fx, fy, cx, cy);
+        float[] b = point(depth[v2 * w + u], u, v2, fx, fy, cx, cy);
+        float[] n = ScanMap.cross(ScanMap.sub(a, p), ScanMap.sub(b, p));
+        if (!ScanMap.normalize(n)) return null;
+        if (n[0] * -p[0] + n[1] * -p[1] + n[2] * -p[2] < 0) { n[0] = -n[0]; n[1] = -n[1]; n[2] = -n[2]; }
+        return n;
+    }
+    private static float[] point(float d, int u, int v, float fx, float fy, float cx, float cy) {
+        return new float[] {(u + .5f - cx) / fx * d, -(v + .5f - cy) / fy * d, -d};
     }
     private static boolean edge(short[] d, int w, int h, int u, int v, int dm) {
         float limit = Math.max(30, dm * .06f);
@@ -205,12 +278,12 @@ final class DepthFusion {
         return window[n / 2] * .001f;
     }
 
-    private float value(int x, int y, int z, float[] weightOut) {
+    private float value(int x, int y, int z, int c, float[] weightOut) {
         Block b = block(x >> 3, y >> 3, z >> 3, false);
-        if (b == null) { weightOut[0] = 0; return 1; }
+        if (b == null || b.sdf[c] == null) { weightOut[0] = 0; return 1; }
         int k = ((z & 7) * B + (y & 7)) * B + (x & 7);
-        weightOut[0] = b.weight[k];
-        return b.sdf[k];
+        weightOut[0] = b.weight[c][k] / WEIGHT_SCALE;
+        return b.sdf[c][k] / SDF_SCALE;
     }
 
     /** Result of surface extraction: triangle soup and per-vertex confidence 0..1. */
@@ -256,44 +329,81 @@ final class DepthFusion {
         float[] out = new float[4096];
         float[] cov = new float[1024];
         int n = 0, nc = 0;
-        float[] f = new float[8], wv = new float[8], tmp = new float[1];
+        float[][] f = new float[6][8];
+        float[] wv = new float[8], tmp = new float[1], total = new float[6];
+        float[][] grad = new float[6][3];
+        boolean[] cand = new boolean[6];
         int[][] corner = {{0,0,0},{1,0,0},{0,1,0},{1,1,0},{0,0,1},{1,0,1},{0,1,1},{1,1,1}};
         float[][] p = new float[8][3];
         outer:
         for (Block b: list) {
             for (int lz = 0; lz < B; lz += stride) for (int ly = 0; ly < B; ly += stride) for (int lx = 0; lx < B; lx += stride) {
                 int x = b.bx * B + lx, y = b.by * B + ly, z = b.bz * B + lz;
-                boolean ok = true, pos = false, neg = false;
-                for (int c = 0; c < 8; c++) {
-                    f[c] = value(x + corner[c][0] * stride, y + corner[c][1] * stride, z + corner[c][2] * stride, tmp);
-                    wv[c] = tmp[0];
-                    if (wv[c] < minWeight) { ok = false; break; }
-                    if (f[c] > 0) pos = true; else neg = true;
-                }
-                if (!ok || !pos || !neg) continue;
-                // a sign change between two strongly positive/negative truncated values is not a surface.
-                float lo = 1, hi = -1;
-                for (int c = 0; c < 8; c++) { lo = Math.min(lo, f[c]); hi = Math.max(hi, f[c]); }
-                if (hi - lo > 1.6f) continue;
-                for (int c = 0; c < 8; c++) {
-                    p[c][0] = (x + corner[c][0] * stride + .5f) * voxel;
-                    p[c][1] = (y + corner[c][1] * stride + .5f) * voxel;
-                    p[c][2] = (z + corner[c][2] * stride + .5f) * voxel;
-                }
-                float conf = 0;
-                for (int c = 0; c < 8; c++) conf += wv[c];
-                conf = Math.min(1, conf / 8 / 12f);
-                for (int[] tet: TETS) {
-                    int before = n;
-                    n = tetra(tet, f, p, out, n);
-                    if (n != before) {
-                        if (out.length < n + 64) out = Arrays.copyOf(out, out.length * 2);
-                        int verts = (n - before) / 4;
-                        if (cov.length < nc + verts + 8) cov = Arrays.copyOf(cov, cov.length * 2);
-                        for (int k = 0; k < verts; k++) cov[nc++] = conf;
+                int count = 0;
+                for (int c = 0; c < 6; c++) {
+                    cand[c] = false;
+                    if (b.sdf[c] == null) continue;
+                    boolean ok = true, pos = false, neg = false;
+                    float sum = 0;
+                    for (int k = 0; k < 8; k++) {
+                        f[c][k] = value(x + corner[k][0] * stride, y + corner[k][1] * stride, z + corner[k][2] * stride, c, tmp);
+                        if (tmp[0] < minWeight) { ok = false; break; }
+                        sum += tmp[0];
+                        if (f[c][k] > 0) pos = true; else neg = true;
                     }
-                    if (n / 12 >= maxFaces) break outer;
-                    if (out.length < n + 64) out = Arrays.copyOf(out, out.length * 2);
+                    if (!ok || !pos || !neg) continue;
+                    // a sign change between two strongly positive/negative truncated values is not a surface.
+                    float lo = 1, hi = -1;
+                    for (int k = 0; k < 8; k++) { lo = Math.min(lo, f[c][k]); hi = Math.max(hi, f[c][k]); }
+                    if (hi - lo > 1.6f) continue;
+                    // field gradient points to free space: the surface normal of this candidate.
+                    float gx = 0, gy = 0, gz = 0;
+                    for (int k = 0; k < 8; k++) {
+                        gx += corner[k][0] == 1 ? f[c][k]: -f[c][k];
+                        gy += corner[k][1] == 1 ? f[c][k]: -f[c][k];
+                        gz += corner[k][2] == 1 ? f[c][k]: -f[c][k];
+                    }
+                    float gl = (float) Math.sqrt(gx * gx + gy * gy + gz * gz);
+                    if (gl < 1e-6f) continue;
+                    grad[c][0] = gx / gl; grad[c][1] = gy / gl; grad[c][2] = gz / gl;
+                    // the field must describe a surface facing its own direction.
+                    if (grad[c][0] * AXES[c][0] + grad[c][1] * AXES[c][1] + grad[c][2] * AXES[c][2] < .05f) continue;
+                    total[c] = sum;
+                    cand[c] = true;
+                    count++;
+                }
+                if (count == 0) continue;
+                for (int k = 0; k < 8; k++) {
+                    p[k][0] = (x + corner[k][0] * stride + .5f) * voxel;
+                    p[k][1] = (y + corner[k][1] * stride + .5f) * voxel;
+                    p[k][2] = (z + corner[k][2] * stride + .5f) * voxel;
+                }
+                for (int c = 0; c < 6; c++) {
+                    if (!cand[c]) continue;
+                    // among fields describing the same side of a surface, keep the one aligned best
+                    // with the normal; fields seeing opposite sides (thin objects) both survive.
+                    float score = score(c, grad[c], total[c]);
+                    boolean best = true;
+                    for (int o = 0; o < 6 && best; o++) {
+                        if (o == c || !cand[o]) continue;
+                        float agree = grad[c][0] * grad[o][0] + grad[c][1] * grad[o][1] + grad[c][2] * grad[o][2];
+                        if (agree <= .3f) continue;
+                        float so = score(o, grad[o], total[o]);
+                        if (so > score || (so == score && o < c)) best = false;
+                    }
+                    if (!best) continue;
+                    float conf = Math.min(1, total[c] / 8 / 12f);
+                    for (int[] tet: TETS) {
+                        int before = n;
+                        n = tetra(tet, f[c], p, out, n);
+                        if (n != before) {
+                            int verts = (n - before) / 4;
+                            if (cov.length < nc + verts + 8) cov = Arrays.copyOf(cov, cov.length * 2);
+                            for (int k = 0; k < verts; k++) cov[nc++] = conf;
+                        }
+                        if (out.length < n + 64) out = Arrays.copyOf(out, out.length * 2);
+                        if (n / 12 >= maxFaces) break outer;
+                    }
                 }
             }
         }
@@ -347,6 +457,10 @@ final class DepthFusion {
     private static void union(int[] p, int a, int b) {
         a = find(p, a); b = find(p, b);
         if (a != b) p[a] = b;
+    }
+    private static float score(int c, float[] g, float weight) {
+        float align = g[0] * AXES[c][0] + g[1] * AXES[c][1] + g[2] * AXES[c][2];
+        return align + .25f * Math.min(1, weight / (8 * 12f));
     }
     private static void put(float[] out, int n, float[] a, float[] b, float fa, float fb) {
         // canonical edge direction: shared edges of neighbouring cells yield bit-identical vertices.

@@ -499,7 +499,7 @@ public final class SurfaceRegression {
         }
         float[] e=java.util.Arrays.copyOf(err,n);java.util.Arrays.sort(e);
         float median=e[n/2],p90=e[(int)(n*.9)];
-        System.out.println("depthFusion: vertices="+n+" median="+median*1000+"mm p90="+p90*1000+"mm top="+top+" side="+side);
+        System.out.println("depthFusion: vertices="+n+" median="+median*1000+"mm p90="+p90*1000+"mm top="+top+" side="+side+" blocks="+fusion.blocks()+" channels="+fusion.channels());
         require(median<.0025f,"median surface error below 2.5 mm, got "+median);
         require(p90<.006f,"90% of surface within 6 mm, got "+p90);
         require(top>100&&side>20,"box top and sides reconstructed");
@@ -548,8 +548,48 @@ public final class SurfaceRegression {
         int none=new DepthFusion(.006f).integrate(raw,conf,null,0,16,9,14,14,8,4.5f,eye,q0,60,1.2f);
         require(none==raw.length/2,"without dense only raw pixels: "+none);
     }
+    // renders depth of an SDF scene for a camera at eye looking at target (ARCore camera axes).
+    interface Scene{float sdf(float x,float y,float z);}
+    private static short[] render(Scene sc,float[] eye,float[] q,int w,int h,float fx,float cx,float cy,java.util.Random rnd,float noise){
+        float[][] r=DepthFusion.rotation(q);short[] depth=new short[w*h];
+        for(int v=0;v<h;v++)for(int u=0;u<w;u++){
+            float xc=(u+.5f-cx)/fx,yc=-(v+.5f-cy)/fx,len=(float)Math.sqrt(xc*xc+yc*yc+1);
+            float rx=xc/len,ry=yc/len,rz=-1/len;
+            float dx=r[0][0]*rx+r[0][1]*ry+r[0][2]*rz,dy=r[1][0]*rx+r[1][1]*ry+r[1][2]*rz,dz=r[2][0]*rx+r[2][1]*ry+r[2][2]*rz;
+            float t=0;boolean hit=false;
+            for(int i=0;i<600&&t<1.5f;i++){float d=sc.sdf(eye[0]+dx*t,eye[1]+dy*t,eye[2]+dz*t);if(d<.0003f){hit=true;break;}t+=Math.max(d,.0008f);}
+            if(hit)depth[v*w+u]=(short)Math.round((t/len+(float)rnd.nextGaussian()*noise)*1000);
+        }
+        return depth;
+    }
+    private static void thinPlate(){
+        // 5 mm plate, 20x20 cm, seen from above and from below: both faces must survive.
+        Scene plate=(x,y,z)->{float qx=Math.abs(x)-.10f,qy=Math.abs(y)-.10f,qz=Math.abs(z)-.0025f;
+            float ox=Math.max(qx,0),oy=Math.max(qy,0),oz=Math.max(qz,0);
+            return (float)Math.sqrt(ox*ox+oy*oy+oz*oz)+Math.min(Math.max(qx,Math.max(qy,qz)),0);};
+        DepthFusion fusion=new DepthFusion(.006f);java.util.Random rnd=new java.util.Random(5);
+        for(int k=0;k<24;k++){
+            double a=k*2*Math.PI/12;boolean below=k>=12;
+            float[] eye={(float)(.30*Math.cos(a)),(float)(.30*Math.sin(a)),below?-.28f:.28f};
+            float[] q=lookAt(eye,new float[]{0,0,0});
+            fusion.integrate(render(plate,eye,q,160,90,125,80,45,rnd,.002f),null,160,90,125,125,80,45,eye,q,0,1.2f);
+        }
+        DepthFusion.Mesh m=fusion.extract(2,Integer.MAX_VALUE/16);
+        int top=0,bottom=0,wrongTop=0,wrongBottom=0;
+        for(int i=0;i<m.data.length;i+=12){
+            float cxm=(m.data[i]+m.data[i+4]+m.data[i+8])/3,cym=(m.data[i+1]+m.data[i+5]+m.data[i+9])/3,czm=(m.data[i+2]+m.data[i+6]+m.data[i+10])/3;
+            if(Math.abs(cxm)>.08f||Math.abs(cym)>.08f)continue;
+            float ux=m.data[i+4]-m.data[i],uy=m.data[i+5]-m.data[i+1],vx=m.data[i+8]-m.data[i],vy=m.data[i+9]-m.data[i+1];
+            boolean up=ux*vy-uy*vx>0;
+            if(Math.abs(czm-.0025f)<.002f){if(up)top++;else wrongTop++;}
+            if(Math.abs(czm+.0025f)<.002f){if(!up)bottom++;else wrongBottom++;}
+        }
+        System.out.println("thinPlate: top="+top+" bottom="+bottom+" wrongTop="+wrongTop+" wrongBottom="+wrongBottom);
+        require(top>200&&bottom>200,"both faces of a 5 mm plate are reconstructed: top="+top+" bottom="+bottom);
+        require(wrongTop<top/10&&wrongBottom<bottom/10,"faces point outwards");
+    }
     public static void main(String[] args) {
-        optics();extrinsics();persistentPlane();foreground();coverage();incremental();planarRescan();texture();meshUnify();coverageQuality();protectedMesh();internalHole();textureCompletion();detailAndSpikes();waveRegression();branchedHoles();retopology();edgeRefinement();neuralFusion();surfaceAtlas();poseRelocalization();depthFusion();
+        optics();extrinsics();persistentPlane();foreground();coverage();incremental();planarRescan();texture();meshUnify();coverageQuality();protectedMesh();internalHole();textureCompletion();detailAndSpikes();waveRegression();branchedHoles();retopology();edgeRefinement();neuralFusion();surfaceAtlas();poseRelocalization();depthFusion();thinPlate();
         System.out.println("Surface regression checks passed");
     }
 }
