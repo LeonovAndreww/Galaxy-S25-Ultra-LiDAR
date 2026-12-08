@@ -2,7 +2,7 @@ package com.vavin.vl53live;
 
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.HashMap;
+import java.util.concurrent.ConcurrentHashMap;
 
 /** Dense volumetric reconstruction from ARCore raw depth maps (160x90 on the S25 Ultra),
  * metrically corrected by the hardware ToF sensor.
@@ -83,7 +83,8 @@ final class DepthFusion {
     }
 
     final float voxel, trunc;
-    private final HashMap<Long, Block> blocks = new HashMap<>();
+    // concurrent: the live preview reads blocks while depth frames are being integrated
+    private final ConcurrentHashMap<Long, Block> blocks = new ConcurrentHashMap<>();
     final Calibration calibration = new Calibration();
     private int frames, version, channels;
     private Block cache;
@@ -121,9 +122,12 @@ final class DepthFusion {
     private boolean ensure(Block b, int c) {
         if (b.sdf[c] != null) return true;
         if (channels >= MAX_CHANNELS) return false;
-        b.sdf[c] = new short[B3];
-        Arrays.fill(b.sdf[c], (short) SDF_SCALE);
+        // publish weights first and a filled field second: a concurrent reader then sees
+        // either no channel or an empty one (weight 0), never a half-initialised field.
+        short[] sdf = new short[B3];
+        Arrays.fill(sdf, (short) SDF_SCALE);
         b.weight[c] = new short[B3];
+        b.sdf[c] = sdf;
         channels++;
         return true;
     }
@@ -280,16 +284,20 @@ final class DepthFusion {
 
     private float value(int x, int y, int z, int c, float[] weightOut) {
         Block b = block(x >> 3, y >> 3, z >> 3, false);
-        if (b == null || b.sdf[c] == null) { weightOut[0] = 0; return 1; }
+        short[] sdf = b == null ? null: b.sdf[c], wt = b == null ? null: b.weight[c];
+        if (sdf == null || wt == null) { weightOut[0] = 0; return 1; }
         int k = ((z & 7) * B + (y & 7)) * B + (x & 7);
-        weightOut[0] = b.weight[c][k] / WEIGHT_SCALE;
-        return b.sdf[c][k] / SDF_SCALE;
+        weightOut[0] = wt[k] / WEIGHT_SCALE;
+        return sdf[k] / SDF_SCALE;
     }
 
     /** Result of surface extraction: triangle soup and per-vertex confidence 0..1. */
     static final class Mesh {
         final float[] data, coverage;
-        Mesh(float[] d, float[] c) { data = d; coverage = c; }
+        /** extraction stopped at the face limit, so part of the surface is missing */
+        final boolean truncated;
+        Mesh(float[] d, float[] c) { this(d, c, false); }
+        Mesh(float[] d, float[] c, boolean t) { data = d; coverage = c; truncated = t; }
     }
 
     /** Extracts the whole surface within a face budget. Never truncates spatially: when the
@@ -299,33 +307,37 @@ final class DepthFusion {
         return extractWithin(minWeight, maxFaces, 1);
     }
     Mesh extractWithin(float minWeight, int maxFaces, int startStride) {
+        // every attempt stops at the face budget, so memory stays bounded however large the
+        // scan is; a truncated attempt only says "too big", the next one is coarser.
         float w = minWeight;
         int stride = startStride;
-        Mesh m = extract(w, Integer.MAX_VALUE / 16, stride);
+        Mesh m = extract(w, maxFaces + 1, stride);
         // sparse scans (little motion): lower the threshold rather than return nothing.
         while (m.data.length == 0 && w > .3f) {
             w *= .5f;
-            m = extract(w, Integer.MAX_VALUE / 16, stride);
+            m = extract(w, maxFaces + 1, stride);
         }
         // coarser cells must stay within the truncation band (trunc = 4 voxels): at most 2x.
-        if (m.data.length / 12 > maxFaces && stride < 2) {
+        if (m.truncated && stride < 2) {
             stride = 2;
-            m = extract(w, Integer.MAX_VALUE / 16, stride);
+            m = extract(w, maxFaces + 1, stride);
         }
         // still too large: drop the least-observed surface first (never a spatial cut-off).
-        for (int attempt = 0; attempt < 6 && m.data.length / 12 > maxFaces; attempt++) {
+        for (int attempt = 0; attempt < 6 && m.truncated; attempt++) {
             w *= 1.5f;
-            m = extract(w, Integer.MAX_VALUE / 16, stride);
+            m = extract(w, maxFaces + 1, stride);
         }
         return m;
     }
     /** Extracts the zero level set. minWeight drops voxels seen too rarely (noise). */
-    synchronized Mesh extract(float minWeight, int maxFaces) {
+    Mesh extract(float minWeight, int maxFaces) {
         return extract(minWeight, maxFaces, 1);
     }
     /** stride: cell size in voxels (1 = full resolution); must divide the block size. */
-    synchronized Mesh extract(float minWeight, int maxFaces, int stride) {
+    Mesh extract(float minWeight, int maxFaces, int stride) {
+        // no lock while walking the volume: integration keeps running during a preview build.
         ArrayList<Block> list = new ArrayList<>(blocks.values());
+        boolean truncated = false;
         float[] out = new float[4096];
         float[] cov = new float[1024];
         int n = 0, nc = 0;
@@ -402,12 +414,12 @@ final class DepthFusion {
                             for (int k = 0; k < verts; k++) cov[nc++] = conf;
                         }
                         if (out.length < n + 64) out = Arrays.copyOf(out, out.length * 2);
-                        if (n / 12 >= maxFaces) break outer;
+                        if (n / 12 >= maxFaces) { truncated = true; break outer; }
                     }
                 }
             }
         }
-        return new Mesh(Arrays.copyOf(out, n), Arrays.copyOf(cov, nc));
+        return new Mesh(Arrays.copyOf(out, n), Arrays.copyOf(cov, nc), truncated);
     }
     /** Removes small disconnected fragments (noise islands) from a triangle soup. */
     static Mesh clean(Mesh m, int minTriangles, float minFraction) {

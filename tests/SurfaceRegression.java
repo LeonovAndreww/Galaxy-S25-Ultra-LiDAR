@@ -482,6 +482,7 @@ public final class SurfaceRegression {
         // the budgeted mesh must span the scene in both axes (no spatial truncation stripes).
         float[] cb=bounds(capped.data);
         require(cb[0]<-.15f&&cb[3]>.15f&&cb[1]<-.15f&&cb[4]>.15f,"budgeted mesh covers the scene: "+java.util.Arrays.toString(cb));
+        require(!capped.truncated&&fusion.extract(2,100).truncated,"truncation is reported");
         DepthFusion.Mesh coarse=fusion.extract(2,Integer.MAX_VALUE/16,2),fine=fusion.extract(2,Integer.MAX_VALUE/16,1);
         require(coarse.data.length*2<fine.data.length,"stride 2 is much lighter: "+coarse.data.length/12+" vs "+fine.data.length/12);
         float[] c2=bounds(coarse.data),f1=bounds(fine.data);
@@ -656,8 +657,32 @@ public final class SurfaceRegression {
         PhotoMesh.Frame f=new PhotoMesh.Frame(1,new float[]{0,0,0},new float[]{0,0,0,1},300,300,256,192,rgb);
         require(f.top==b[0]&&f.bottom==b[1],"frame stores the band");
     }
+    // the live preview extracts while depth frames are integrated on another thread
+    static void concurrentPreview(){
+        int w=160,h=90;float fx=120,fy=120,cx=80,cy=45;
+        DepthFusion fusion=new DepthFusion(.006f);
+        short[] depth=new short[w*h];java.util.Arrays.fill(depth,(short)600);
+        Throwable[] fail={null};
+        Thread writer=new Thread(()->{
+            try{
+                for(int k=0;k<300;k++){
+                    float[] eye={(k%30)*.03f-.45f,(k/30)*.03f-.15f,0};
+                    fusion.integrate(depth,null,w,h,fx,fy,cx,cy,eye,new float[]{0,0,0,1},0,1.2f);
+                }
+            }catch(Throwable e){fail[0]=e;}
+        });
+        writer.start();
+        int built=0;
+        while(writer.isAlive()){fusion.extractWithin(1.2f,5_000,2);built++;}
+        try{writer.join();}catch(InterruptedException e){throw new AssertionError(e);}
+        require(fail[0]==null,"integration alongside preview: "+fail[0]);
+        require(built>0,"preview ran during integration");
+        DepthFusion.Mesh m=fusion.extractWithin(2,200_000);
+        require(m.data.length>0&&!m.truncated,"surface after concurrent build: "+m.data.length/12);
+        for(int i=0;i<m.data.length;i+=4)require(Math.abs(m.data[i+2]+.6f)<.02f,"plane stays at 0.6 m: "+m.data[i+2]);
+    }
     public static void main(String[] args) {
-        optics();extrinsics();persistentPlane();foreground();coverage();incremental();planarRescan();texture();meshUnify();coverageQuality();protectedMesh();internalHole();textureCompletion();detailAndSpikes();waveRegression();branchedHoles();retopology();edgeRefinement();neuralFusion();surfaceAtlas();poseRelocalization();depthFusion();thinPlate();photoBands();
+        optics();extrinsics();persistentPlane();foreground();coverage();incremental();planarRescan();texture();meshUnify();coverageQuality();protectedMesh();internalHole();textureCompletion();detailAndSpikes();waveRegression();branchedHoles();retopology();edgeRefinement();neuralFusion();surfaceAtlas();poseRelocalization();depthFusion();concurrentPreview();thinPlate();photoBands();
         try{rawScanRoundTrip();}catch(Exception e){throw new AssertionError("raw scan",e);}
         System.out.println("Surface regression checks passed");
     }

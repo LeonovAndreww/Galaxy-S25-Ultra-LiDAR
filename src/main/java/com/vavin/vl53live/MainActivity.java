@@ -193,6 +193,7 @@ public final class MainActivity extends Activity {
     private volatile MeshData meshData;
     private volatile int poseEpoch;
     private long lastMeshBuild;
+    private volatile long lastMeshMs;
     private volatile int attemptedScan = - 1, attemptedFrames = - 1;
     private volatile boolean attemptedFinal;
     private static final class MeshData {
@@ -1521,11 +1522,13 @@ public final class MainActivity extends Activity {
         int version = tsdf.version();
         boolean changed = attemptedScan != id || (highQuality ? !attemptedFinal: version != depthBuiltVersion);
         if (!(scanning || highQuality) || !changed || tsdf.frames() == 0 && !highQuality) return;
-        if (!highQuality && now - lastMeshBuild < 1300) return;
+        // a large scene takes longer to preview: refresh less often so fusion keeps the CPU.
+        if (!highQuality && now - lastMeshBuild < Math.max(1300, 3 * lastMeshMs)) return;
         if (!meshBusy.compareAndSet(false, true)) return;
         lastMeshBuild = now;
         meshWorker.execute(() -> {
             int frames = map.status().frames;
+            long started = SystemClock.elapsedRealtime();
             try {
                 if (highQuality) {
                     progress(id, 5, "Завершение слияния глубины");
@@ -1567,6 +1570,7 @@ public final class MainActivity extends Activity {
                 }
             }
             finally {
+                if (!highQuality) lastMeshMs = SystemClock.elapsedRealtime() - started;
                 if (scanId == id) {
                     attemptedFrames = frames;
                     attemptedScan = id;
