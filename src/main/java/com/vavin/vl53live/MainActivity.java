@@ -1139,31 +1139,23 @@ public final class MainActivity extends Activity {
         if (delta != 0) approx++;
         int epoch = poseEpoch, limit = far;
         float angle = fov;
-        try {
-            fusion.execute(() -> {
-                synchronized (map) {
-                    if (!scanning || p.scan != scanId || epoch != poseEpoch) return;
-                    int n = map.add(f, p.t, p.q, NEAR, limit, angle, false, fastScan);
-                    map.pose(f.timeNs, p.t, p.q);
-                    if (scanning && p.scan == scanId) accepted += n;
-                }
+        Runnable job = () -> {
+            synchronized (map) {
+                if (!scanning || p.scan != scanId || epoch != poseEpoch) return;
+                int n = map.add(f, p.t, p.q, NEAR, limit, angle, false, fastScan);
+                map.pose(f.timeNs, p.t, p.q);
+                if (scanning && p.scan == scanId) accepted += n;
             }
-            );
+        };
+        try {
+            fusion.execute(job);
         }
         catch (RejectedExecutionException e) {
             // при перегрузке очереди выбираем свежий кадр, музей старых нам не нужен.
             if (fusion.getQueue().poll() != null) {
                 dropped++;
                 try {
-                    fusion.execute(() -> {
-                        synchronized (map) {
-                            if (!scanning || p.scan != scanId || epoch != poseEpoch) return;
-                            int n = map.add(f, p.t, p.q, NEAR, limit, angle, false, fastScan);
-                            map.pose(f.timeNs, p.t, p.q);
-                            if (scanning && p.scan == scanId) accepted += n;
-                        }
-                    }
-                    );
+                    fusion.execute(job);
                 }
                 catch (RejectedExecutionException ignored) {
                     dropped++;
