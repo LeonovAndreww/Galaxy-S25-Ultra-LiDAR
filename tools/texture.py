@@ -1,6 +1,6 @@
 """Bake a texture atlas for a mesh from the photos of a raw scan.
 
-    python tools/texture.py scan.s25raw mesh.ply out_prefix [--faces 150000] [--size 4096] [--photos 160]
+    python tools/texture.py scan.s25raw mesh.ply out_prefix [--faces 150000] [--size 4096] [--photos 160] [--poses poses.npz]
 
 Writes out_prefix.obj / .mtl / .png (UV atlas) and out_prefix_atlas.ply-free preview data.
 """
@@ -133,6 +133,9 @@ def main():
     faces, size, count = option("--faces", 150000), option("--size", 4096), option("--photos", 160)
     t0 = time.time()
     scan = s25raw.load(src)
+    if "--poses" in sys.argv:
+        import refine_poses
+        refine_poses.apply(scan, sys.argv[sys.argv.index("--poses") + 1])
     photos = [replace(p, cy=p.cy - CROP) for p in scan.photos]
     images = [np.asarray(Image.open(io.BytesIO(p.jpeg)).convert("RGB"))[CROP:384 - CROP] for p in scan.photos]
     idx = pick(photos, images, count)

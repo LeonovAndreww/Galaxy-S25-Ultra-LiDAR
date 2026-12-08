@@ -1,6 +1,6 @@
 """Measure meshes against the ToF sensor, a reference independent of ARCore depth.
 
-    python tools/tof_eval.py scan.s25raw mesh1.ply [mesh2.ply ...] [--offset 16,-18,0]
+    python tools/tof_eval.py scan.s25raw mesh1.ply [mesh2.ply ...] [--offset 16,-18,0] [--poses poses.npz]
 
 For every 4th fresh ToF frame, each zone (150-1400 mm) gives a ray from the sensor; the mesh is
 ray-cast along it and the hit distance compared with the measured one. ToF zones average over
@@ -43,12 +43,17 @@ def zone_points(mm, fov, offset):
 
 
 def main():
-    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    argv = sys.argv[1:]
+    args = [a for k, a in enumerate(argv)
+            if not a.startswith("--") and (k == 0 or argv[k - 1] not in ("--offset", "--poses"))]
     off = [16, -18, 0]
     if "--offset" in sys.argv:
         off = [float(x) for x in sys.argv[sys.argv.index("--offset") + 1].split(",")]
     offset = np.array(off) * 0.001
     scan = s25raw.load(args[0])
+    if "--poses" in sys.argv:
+        import refine_poses
+        refine_poses.apply(scan, sys.argv[sys.argv.index("--poses") + 1])
     rays, meas = [], []
     last = None
     fresh = 0
