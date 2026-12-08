@@ -74,6 +74,12 @@ public final class MainActivity extends Activity {
     private long lastDepthTs,lastDepthImageTs;
     private int depthSubmitted,depthSkippedBusy,depthSameImage,calibFrames;
     private DepthFrame lastCalibrationTof;
+    // median ToF/ARCore range ratio of the latest fresh ToF frame (raw or dense ARCore depth).
+    // Without camera motion ARCore can report several metres for an object 20 cm away.
+    private volatile float depthAgreement = Float.NaN;
+    private volatile long depthAgreementTs;
+    private int depthRejected;
+    static final float AGREEMENT_MIN = .75f, AGREEMENT_MAX = 1.33f;
     private volatile int depthPixels,depthIntegrated,depthBuiltVersion=-1;
     private SensorExtrinsics tofExtrinsics=SensorExtrinsics.IDENTITY;
     private boolean neuralAssist,surfaceAtlasMode;
@@ -719,6 +725,8 @@ public final class MainActivity extends Activity {
             depthSamples.clear();
             depthBuiltVersion = -1;
             depthIntegrated = 0;
+            depthAgreement = Float.NaN;
+            depthRejected = 0;
             gate.reset();
             overlaySafe = false;
             poseQuality = "Стабилизация";
@@ -1430,6 +1438,12 @@ public final class MainActivity extends Activity {
             depthWorker.execute(() -> {
                 try {
                     if (!scanning || scanId != id) return;
+                    float agreement = depthAgreement;
+                    if (Float.isFinite(agreement) && Math.abs(ts - depthAgreementTs) < 500_000_000L
+                        && (agreement < AGREEMENT_MIN || agreement > AGREEMENT_MAX)) {
+                        if (depthRejected++ % 20 == 0) Log.i(TAG, "DEPTHDIAG ToF disagrees with ARCore depth: ratio=" + agreement + " rejected=" + depthRejected);
+                        return;
+                    }
                     RawScan.Writer w = raw;
                     if (w != null) w.depth(ts, sample.depth, sample.conf, sample.dense, sample.w, sample.h, sample.fx, sample.fy, sample.cx, sample.cy, sample.t, sample.q);
                     long t0 = SystemClock.elapsedRealtimeNanos();
@@ -1463,8 +1477,8 @@ public final class MainActivity extends Activity {
         if (s == null || !fresh) return;
         float[] tofM = new float[64], arM = new float[64];
         float[][] r = DepthFusion.rotation(s.q);
-        float[] frameRatios = new float[64];
-        int nr = 0;
+        float[] frameRatios = new float[64], agree = new float[64];
+        int nr = 0, na = 0;
         for (int i = 0; i < 64; i++) {
             int mm = f.mm[i];
             if (mm < 150 || mm > 1400) continue;
@@ -1476,11 +1490,18 @@ public final class MainActivity extends Activity {
                 r[0][2] * dx + r[1][2] * dy + r[2][2] * dz
             };
             float ar = DepthFusion.sampleDepth(s.depth, s.w, s.h, s.fx, s.fy, s.cx, s.cy, pc);
+            float any = Float.isFinite(ar) || s.dense == null ? ar: DepthFusion.sampleDepth(s.dense, s.w, s.h, s.fx, s.fy, s.cx, s.cy, pc);
+            if (Float.isFinite(any) && any > 0) agree[na++] = -pc[2] / any;
             if (Float.isFinite(ar)) {
                 tofM[nr] = -pc[2];
                 arM[nr] = ar;
                 frameRatios[nr++] = -pc[2] / ar;
             }
+        }
+        if (na >= 8) {
+            Arrays.sort(agree, 0, na);
+            depthAgreement = agree[na / 2];
+            depthAgreementTs = f.timeNs;
         }
         boolean used = tsdf.calibration.addFrame(tofM, arM, nr);
         RawScan.Writer rw = raw;
