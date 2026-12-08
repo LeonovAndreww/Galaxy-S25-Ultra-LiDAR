@@ -85,7 +85,7 @@ def split_long(mesh, max_edge):
     return o3d.geometry.TriangleMesh(o3d.utility.Vector3dVector(np.array(V)), o3d.utility.Vector3iVector(np.array(out)))
 
 
-def plane_polygon(points, n, d, grid, min_area, max_edge=0.0):
+def plane_polygon(points, n, d, grid, min_area, max_edge=0.0, max_hole=0.03, close=3):
     """flat mesh covering the plane's footprint"""
     a = np.cross(n, [0, 1, 0] if abs(n[1]) < 0.9 else [1, 0, 0])
     a /= np.linalg.norm(a)
@@ -97,8 +97,8 @@ def plane_polygon(points, n, d, grid, min_area, max_edge=0.0):
     h, w = ij.max(0) + 4
     occ = np.zeros((h, w), bool)
     occ[ij[:, 0], ij[:, 1]] = True
-    occ = erode(dilate(occ, 3), 3)
-    occ = fill_holes(occ, int(0.03 / grid ** 2))
+    occ = erode(dilate(occ, close), close)
+    occ = fill_holes(occ, int(max_hole / grid ** 2))
     lab = components(occ)
     ids, cnt = np.unique(lab[lab >= 0], return_counts=True)
     keep = np.isin(lab, ids[cnt * grid ** 2 >= min_area])
