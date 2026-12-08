@@ -1,6 +1,6 @@
 """Rebuild a scanned room the way one would block it out by hand.
 
-    python tools/blockout.py mesh.ply out.ply [--grid 0.01] [--min-plane 0.12]
+    python tools/blockout.py mesh.ply out.ply [--grid 0.01] [--min-plane 0.12] [--max-edge 0.06]
 
 Large planes (desk, walls, floor) are replaced by flat polygons cut from their
 footprint on a grid. What stands on them is split into objects: an object whose
@@ -64,7 +64,28 @@ def fill_holes(m, max_cells):
     return out
 
 
-def plane_polygon(points, n, d, grid, min_area):
+def split_long(mesh, max_edge):
+    """bisect triangles along their longest edge until every edge is short enough;
+    on a flat polygon the T-junctions this leaves do not open cracks"""
+    V = [v for v in np.asarray(mesh.vertices)]
+    T = [t for t in np.asarray(mesh.triangles)]
+    out = []
+    while T:
+        t = T.pop()
+        p = [V[i] for i in t]
+        e = [np.linalg.norm(p[(k + 1) % 3] - p[k]) for k in range(3)]
+        k = int(np.argmax(e))
+        if e[k] <= max_edge:
+            out.append(t)
+            continue
+        a, b, c = t[k], t[(k + 1) % 3], t[(k + 2) % 3]
+        V.append((V[a] + V[b]) / 2)
+        m = len(V) - 1
+        T += [np.array([a, m, c]), np.array([m, b, c])]
+    return o3d.geometry.TriangleMesh(o3d.utility.Vector3dVector(np.array(V)), o3d.utility.Vector3iVector(np.array(out)))
+
+
+def plane_polygon(points, n, d, grid, min_area, max_edge=0.0):
     """flat mesh covering the plane's footprint"""
     a = np.cross(n, [0, 1, 0] if abs(n[1]) < 0.9 else [1, 0, 0])
     a /= np.linalg.norm(a)
@@ -100,7 +121,7 @@ def plane_polygon(points, n, d, grid, min_area):
         m.triangles = o3d.utility.Vector3iVector(tris[:, ::-1])
     target = max(200, len(tris) // 40)
     m = m.simplify_quadric_decimation(target, boundary_weight=50.0)
-    return m
+    return split_long(m, max_edge) if max_edge else m
 
 
 def box(origin, ax, ay, az):
@@ -249,7 +270,7 @@ def main():
         pcm = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(P[member]))
         dist = np.asarray(o3d.geometry.PointCloud(o3d.utility.Vector3dVector(P[near])).compute_point_cloud_distance(pcm))
         sel = np.nonzero(near)[0][dist < 0.08]
-        poly = plane_polygon(P[sel], n, d, grid, 0.02)
+        poly = plane_polygon(P[sel], n, d, grid, 0.02, option("--max-edge", 0.06))
         if poly is None:
             continue
         used[sel] = True
@@ -288,6 +309,8 @@ def main():
                 continue
             m, kind = object_mesh(P[idx], N[idx], supports if gi == 0 else [], grid)
             if m is not None and len(m.triangles):
+                if kind == "block":
+                    m = split_long(m, option("--max-edge", 0.06))
                 parts.append((kind, m))
                 kinds[kind] += 1
     print(f"objects: {kinds['block']} blocks, {kinds['surface']} simplified surfaces")
