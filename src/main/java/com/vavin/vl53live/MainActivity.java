@@ -1699,28 +1699,7 @@ public final class MainActivity extends Activity {
         if (dim[0] <= 0 || dim[1] <= 0) return;
         Pose rel = reference.inverse().compose(c.getPose());
         float[] t = rel.getTranslation(), q = rel.getRotationQuaternion(), f = in.getFocalLength(), pp = in.getPrincipalPoint();
-        if (!fullPhotos.observe(ts, t, q, f[0], f[1], pp[0], pp[1], dim[0], dim[1], !imu.fast())) return;
-        int token = captureToken;
-        worker.post(() -> {
-            boolean ok = false;
-            CameraCaptureSession s = capture;
-            CaptureRequest.Builder b = activeBuilder;
-            Surface full = fullPhotos.surface();
-            if (s != null && b != null && full != null && current(token)) try {
-                b.addTarget(full);
-                // sensor orientation, like the intrinsics; the request settings only affect JPEG output
-                b.set(CaptureRequest.JPEG_ORIENTATION, 0);
-                b.set(CaptureRequest.JPEG_QUALITY, (byte) 95);
-                CaptureRequest r = b.build();
-                b.removeTarget(full);
-                s.capture(r, callback(token), worker);
-                ok = true;
-            }
-            catch (Exception e) {
-                Log.w(TAG, "Full photo request", e);
-            }
-            fullPhotos.requested(ts, t, q, ok);
-        });
+        fullPhotos.observe(ts, t, q, f[0], f[1], pp[0], pp[1], dim[0], dim[1], !imu.fast());
     }
     private void capturePhoto(Frame frame, ArRenderer renderer) {
         if (!scanning || !overlaySafe || imu.fast()) return;

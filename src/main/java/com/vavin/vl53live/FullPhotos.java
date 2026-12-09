@@ -19,11 +19,11 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.function.Supplier;
 
 /**
- * Full-resolution camera frames for photogrammetry on a PC. The repeating request stays as
- * ARCore needs it; about once a second, when the phone is steady and has moved, one single
- * request also fills a large JPEG stream (the camera's hardware encoder, so no big frame is
- * ever copied into the Java heap). That frame gets the ARCore pose of the same sensor
- * timestamp and goes to the raw scan.
+ * Full-resolution camera frames for photogrammetry on a PC. In shared-camera mode ARCore
+ * puts app surfaces into its own repeating request, so a large JPEG stream (the camera's
+ * hardware encoder) delivers every frame. Nearly all are closed at once without copying;
+ * about once a second, when the phone is steady and has moved, the next frame is kept with
+ * the ARCore pose of the same sensor timestamp and goes to the raw scan.
  */
 final class FullPhotos {
     private static final String TAG = "VL53TableScan";
@@ -44,19 +44,21 @@ final class FullPhotos {
     private volatile long requestedAt;
     private float[] lastT, lastQ;
     private long lastTs;
-    volatile int count, missed;
+    volatile int count, missed, frames;
     /** largest area allowed; lowered when the camera refuses a session with the stream */
     private int areaLimit = MAX_AREA;
 
     FullPhotos(Supplier<RawScan.Writer> raw) { this.raw = raw; }
 
-    /** largest 4:3 JPEG size within the current limit */
+    /** largest 4:3 JPEG size the camera encodes at full frame rate, within the current limit */
     Size choose(StreamConfigurationMap cfg) {
         Size best = null;
         for (Size s: cfg.getOutputSizes(ImageFormat.JPEG)) {
             long area = (long) s.getWidth() * s.getHeight();
             if (area > areaLimit || area < 1920L * 1440) continue;
             if (Math.abs(s.getWidth() * 3 - s.getHeight() * 4) > s.getHeight() / 50) continue;
+            // it runs in ARCore's repeating request: a slower stream would slow tracking down
+            if (cfg.getOutputMinFrameDuration(ImageFormat.JPEG, s) > 34_000_000L) continue;
             if (best == null || area > (long) best.getWidth() * best.getHeight()) best = s;
         }
         return best;
@@ -102,33 +104,28 @@ final class FullPhotos {
 
     /**
      * Notes the pose of an accepted ARCore frame (camera pose in the scan frame, intrinsics of
-     * the CPU image) and says whether to take a full-resolution frame now.
+     * the CPU image) and decides whether the next full-resolution frame is kept.
      */
-    boolean observe(long ts, float[] t, float[] q, float fx, float fy, float cx, float cy, int w, int h, boolean steady) {
-        if (reader == null || size == null) return false;
+    void observe(long ts, float[] t, float[] q, float fx, float fy, float cx, float cy, int w, int h, boolean steady) {
+        if (reader == null || size == null) return;
         float sx = size.getWidth() / (float) w, sy = size.getHeight() / (float) h;
         float[] v = {t[0], t[1], t[2], q[0], q[1], q[2], q[3], fx * sx, fy * sy, (cx + .5f) * sx - .5f, (cy + .5f) * sy - .5f};
         synchronized (poses) { poses.put(ts, v); }
-        if (pending && ts - requestedAt < 2_000_000_000L) return false;
+        if (pending && ts - requestedAt < 2_000_000_000L) return;
         pending = false;
-        if (!steady || ts - lastTs < MIN_INTERVAL_NS) return false;
+        if (!steady || ts - lastTs < MIN_INTERVAL_NS) return;
         if (lastT != null) {
             float dx = t[0] - lastT[0], dy = t[1] - lastT[1], dz = t[2] - lastT[2];
             float move = (float) Math.sqrt(dx * dx + dy * dy + dz * dz);
             float dot = Math.abs(q[0] * lastQ[0] + q[1] * lastQ[1] + q[2] * lastQ[2] + q[3] * lastQ[3]);
             float turn = (float) Math.toDegrees(2 * Math.acos(Math.min(1, dot)));
-            if (move < MIN_MOVE_M && turn < MIN_TURN_DEG) return false;
+            if (move < MIN_MOVE_M && turn < MIN_TURN_DEG) return;
         }
-        pending = true;
-        requestedAt = ts;
-        return true;
-    }
-    /** the request was sent (or failed): remember where this shot was taken */
-    void requested(long ts, float[] t, float[] q, boolean ok) {
-        if (!ok) { pending = false; return; }
         lastTs = ts;
         lastT = t.clone();
         lastQ = q.clone();
+        requestedAt = ts;
+        pending = true;
     }
 
     private void onImage(ImageReader r) {
@@ -136,7 +133,10 @@ final class FullPhotos {
         try { im = r.acquireNextImage(); }
         catch (IllegalStateException e) { return; }
         if (im == null) return;
+        frames++;
         long ts = im.getTimestamp();
+        // not wanted (almost every frame): release the buffer, copy nothing
+        if (!pending || ts < requestedAt) { im.close(); return; }
         int w = im.getWidth(), h = im.getHeight();
         byte[] jpeg = null;
         try {
@@ -171,5 +171,7 @@ final class FullPhotos {
         if (v == null || wr == null) { missed++; return; }
         wr.fullPhoto(ts, new float[]{v[0], v[1], v[2]}, new float[]{v[3], v[4], v[5], v[6]}, v[7], v[8], v[9], v[10], w, h, jpeg);
         count++;
+        if (count % 10 == 1) Log.i(TAG, "Full photo " + count + " " + w + "x" + h + " " + jpeg.length / 1024 + " KB, frames seen " + frames
+            + ", missed " + missed);
     }
 }
