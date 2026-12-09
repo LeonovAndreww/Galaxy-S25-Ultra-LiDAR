@@ -17,7 +17,7 @@ final class RawScan {
     private static final String MAGIC = "S25RAW";
     private static final int VERSION = 1;
     static final int FLAG_DEPTH = 1, FLAG_ATLAS = 2;
-    private static final byte TOF = 'T', CALIB = 'C', DEPTH = 'D', PHOTO = 'P', END = 'E';
+    private static final byte TOF = 'T', CALIB = 'C', DEPTH = 'D', PHOTO = 'P', FULL = 'H', END = 'E';
 
     interface PhotoCodec {
         byte[] encode(int[] rgb, int w, int h);
@@ -44,7 +44,7 @@ final class RawScan {
         private final AtomicInteger pending = new AtomicInteger();
         private final PhotoCodec codec;
         private volatile boolean failed, closed;
-        volatile int tof, depth, photos, skipped;
+        volatile int tof, depth, photos, full, skipped;
 
         Writer(File file, int flags, float fov, PhotoCodec codec) throws IOException {
             this.file = file;
@@ -123,6 +123,19 @@ final class RawScan {
                 o.write(jpeg);
             }, false)) photos++;
         }
+        /** A full-resolution camera frame, already JPEG: for photogrammetry on a PC. */
+        void fullPhoto(long ts, float[] t, float[] q, float fx, float fy, float cx, float cy, int w, int h, byte[] jpeg) {
+            float[] tt = t.clone(), qq = q.clone();
+            if (submit(o -> {
+                o.writeByte(FULL);
+                o.writeLong(ts);
+                writeFloats(o, tt); writeFloats(o, qq);
+                o.writeFloat(fx); o.writeFloat(fy); o.writeFloat(cx); o.writeFloat(cy);
+                o.writeInt(w); o.writeInt(h);
+                o.writeInt(jpeg.length);
+                o.write(jpeg);
+            }, true)) full++;
+        }
         /** Finishes the file. Returns false if anything failed (the partial file is deleted). */
         boolean finish() {
             if (closed) return !failed;
@@ -149,6 +162,8 @@ final class RawScan {
         void calibration(float[] tof, float[] ar, int n);
         void depth(short[] depth, byte[] conf, short[] dense, int w, int h, float fx, float fy, float cx, float cy, float[] t, float[] q);
         void photo(PhotoMesh.Frame f);
+        /** full-resolution frames are only for the PC; the app skips them */
+        default void fullPhoto(long ts, float[] t, float[] q, float fx, float fy, float cx, float cy, int w, int h, byte[] jpeg) {}
         /** returns false to stop reading */
         boolean progress(long read, long total);
     }
@@ -215,6 +230,16 @@ final class RawScan {
                         in.readFully(jpeg);
                         int[] rgb = codec.decode(jpeg, PhotoMesh.W, PhotoMesh.H);
                         if (rgb != null) sink.photo(new PhotoMesh.Frame(ts, t, q, fx, fy, cx, cy, rgb));
+                    }
+                    else if (tag == FULL) {
+                        long ts = in.readLong();
+                        float[] t = readFloats(in, 3), q = readFloats(in, 4);
+                        float fx = in.readFloat(), fy = in.readFloat(), cx = in.readFloat(), cy = in.readFloat();
+                        int w = in.readInt(), hh = in.readInt(), n = in.readInt();
+                        if (n <= 0 || n > 40_000_000) throw new IOException("bad full photo size");
+                        byte[] jpeg = new byte[n];
+                        in.readFully(jpeg);
+                        sink.fullPhoto(ts, t, q, fx, fy, cx, cy, w, hh, jpeg);
                     }
                     else throw new IOException("bad record " + tag);
                 }

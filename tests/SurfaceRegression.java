@@ -607,8 +607,10 @@ public final class SurfaceRegression {
         w.depth(5L,depth,conf,null,16,9,10,11,8,4.5f,new float[]{1,2,3},new float[]{0,.6f,0,.8f});
         int[] rgb=new int[PhotoMesh.W*PhotoMesh.H];for(int i=0;i<rgb.length;i++)rgb[i]=0xff000000|i;
         w.photo(new PhotoMesh.Frame(77L,new float[]{0,0,0},new float[]{0,0,0,1},400,400,256,192,rgb));
+        byte[] jpeg=new byte[100];for(int i=0;i<jpeg.length;i++)jpeg[i]=(byte)(i*3);
+        w.fullPhoto(88L,new float[]{.5f,0,0},new float[]{0,0,0,1},3000,3001,2040,1530,4080,3060,jpeg);
         require(w.finish(),"raw scan written");
-        int[] seen=new int[4];
+        int[] seen=new int[5];
         RawScan.Header h=RawScan.read(file,new RawScan.Sink(){
             public void tof(DepthFrame g,float[] t,float[] q,int near,int limit,float angle,boolean fast){
                 seen[0]++;
@@ -623,10 +625,13 @@ public final class SurfaceRegression {
                 require(ww==16&&hh==9&&fy==11&&cy==4.5f&&q[1]==.6f,"intrinsics and pose survive");
             }
             public void photo(PhotoMesh.Frame p){seen[3]++;require(p.ts==77&&p.cx==256&&java.util.Arrays.equals(p.rgb,rgb),"photo survives");}
+            public void fullPhoto(long ts,float[] t,float[] q,float fx,float fy,float cx,float cy,int ww,int hh,byte[] j){
+                seen[4]++;require(ts==88&&t[0]==.5f&&fy==3001&&cy==1530&&ww==4080&&hh==3060&&java.util.Arrays.equals(j,jpeg),"full photo survives");
+            }
             public boolean progress(long read,long total){return true;}
         },codec);
         require(h.depth()&&!h.atlas()&&h.fov==44.5f,"raw header");
-        require(seen[0]==1&&seen[1]==1&&seen[2]==1&&seen[3]==1,"all records replayed: "+java.util.Arrays.toString(seen));
+        require(seen[0]==1&&seen[1]==1&&seen[2]==1&&seen[3]==1&&seen[4]==1,"all records replayed: "+java.util.Arrays.toString(seen));
         // an interrupted recording (app killed) still replays what was written
         byte[] all=java.nio.file.Files.readAllBytes(file.toPath());
         java.io.ByteArrayOutputStream plain=new java.io.ByteArrayOutputStream();
@@ -642,7 +647,7 @@ public final class SurfaceRegression {
             public void photo(PhotoMesh.Frame p){partial[0]++;}
             public boolean progress(long read,long total){return true;}
         },codec);
-        require(partial[0]==3,"truncated file keeps complete records: "+partial[0]);
+        require(partial[0]==4,"truncated file keeps complete records: "+partial[0]);
     }
     private static void photoBands(){
         int W=PhotoMesh.W,H=PhotoMesh.H;int[] rgb=new int[W*H];java.util.Random r=new java.util.Random(3);

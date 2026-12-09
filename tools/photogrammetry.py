@@ -1,0 +1,180 @@
+"""Photogrammetry for a raw scan with COLMAP, starting from the ARCore camera poses.
+
+    python tools/photogrammetry.py scan.s25raw workdir --colmap path/to/colmap.exe
+        [--poses poses.npz] [--center x,y,z --radius 0.4] [--size 1600] [--max-images 150] [--small]
+
+Uses the full-resolution photos of the scan (or, with --small or when there are none, the
+512x384 texture photos). ARCore already knows where every photo was taken, so COLMAP skips
+the fragile pose search: it matches features, triangulates them from those poses, refines
+poses and points in a bundle adjustment (ARCore is off by centimetres, stereo needs pixels),
+computes a depth map per photo on the GPU and fuses them into a point cloud and a mesh.
+--center/--radius keep only photos looking at a small object, which also bounds disk use.
+"""
+import io
+import os
+import sqlite3
+import subprocess
+import sys
+import time
+
+import numpy as np
+from PIL import Image
+
+import s25raw
+from compare_depth import rotation
+from reconstruct import CROP, extrinsic
+
+
+def option(name, default):
+    return type(default)(sys.argv[sys.argv.index(name) + 1]) if name in sys.argv else default
+
+
+def run(colmap, *args):
+    t0 = time.time()
+    cmd = [colmap, *[str(a) for a in args]]
+    r = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+    if r.returncode:
+        print(r.stdout[-3000:], r.stderr[-3000:])
+        raise SystemExit(f"{args[0]} failed")
+    print(f"  {args[0]} {time.time() - t0:.0f}s", flush=True)
+    return r.stdout + r.stderr
+
+
+def quat_wxyz(r):
+    w = np.sqrt(max(0.0, 1 + np.trace(r))) / 2
+    x = np.copysign(np.sqrt(max(0.0, 1 + r[0, 0] - r[1, 1] - r[2, 2])) / 2, r[2, 1] - r[1, 2])
+    y = np.copysign(np.sqrt(max(0.0, 1 - r[0, 0] + r[1, 1] - r[2, 2])) / 2, r[0, 2] - r[2, 0])
+    z = np.copysign(np.sqrt(max(0.0, 1 - r[0, 0] - r[1, 1] + r[2, 2])) / 2, r[1, 0] - r[0, 1])
+    q = np.array([w, x, y, z])
+    return q / np.linalg.norm(q)
+
+
+def frames(scan, small):
+    """(name, pose t, q, fx, fy, cx, cy, jpeg or PIL loader) of the photos to use"""
+    out = []
+    if scan.full and not small:
+        for i, p in enumerate(scan.full):
+            out.append((f"f{i:04d}.jpg", p, p.fx, p.fy, p.cx, p.cy, lambda p=p: Image.open(io.BytesIO(p.jpeg))))
+    else:
+        for i, p in enumerate(scan.photos):
+            # the GPU photos are letterboxed: only rows CROP..384-CROP are real
+            out.append((f"p{i:04d}.jpg", p, p.fx, p.fy, p.cx, p.cy - CROP,
+                        lambda p=p: Image.open(io.BytesIO(p.jpeg)).crop((0, CROP, 512, 384 - CROP))))
+    return out
+
+
+def looks_at(p, center, radius):
+    cam = (center - p.t) @ rotation(p.q)
+    z = -cam[2]
+    if z < 0.08 or z > 1.5:
+        return False
+    return np.hypot(cam[0], cam[1]) < (radius + z * 0.6)
+
+
+def main():
+    src, work = sys.argv[1], sys.argv[2]
+    colmap = option("--colmap", "colmap")
+    size = option("--size", 1600)
+    max_images = option("--max-images", 150)
+    small = "--small" in sys.argv
+    scan = s25raw.load(src)
+    if "--poses" in sys.argv:
+        import refine_poses
+        refine_poses.apply(scan, option("--poses", ""))
+    items = frames(scan, small)
+    if "--center" in sys.argv:
+        center = np.array([float(v) for v in option("--center", "").split(",")])
+        radius = option("--radius", 0.4)
+        items = [it for it in items if looks_at(it[1], center, radius)]
+    if len(items) > max_images:
+        items = [items[int(i)] for i in np.linspace(0, len(items) - 1, max_images)]
+    print(f"{len(items)} photos ({'full resolution' if scan.full and not small else '512x384'})")
+    if len(items) < 3:
+        raise SystemExit("not enough photos")
+
+    img_dir = os.path.join(work, "images")
+    os.makedirs(img_dir, exist_ok=True)
+    for name, p, *_rest, load in items:
+        path = os.path.join(img_dir, name)
+        if not os.path.exists(path):
+            load().convert("RGB").save(path, quality=95)
+    w, h = Image.open(os.path.join(img_dir, items[0][0])).size
+    fx, fy, cx, cy = (float(np.median([it[k] for it in items])) for k in (2, 3, 4, 5))
+
+    db = os.path.join(work, "database.db")
+    if os.path.exists(db):
+        os.remove(db)
+    run(colmap, "feature_extractor", "--database_path", db, "--image_path", img_dir,
+        "--ImageReader.camera_model", "PINHOLE", "--ImageReader.single_camera", 1,
+        "--ImageReader.camera_params", f"{fx},{fy},{cx},{cy}",
+        "--FeatureExtraction.max_image_size", max(w, h))
+    if len(items) <= 200:
+        run(colmap, "exhaustive_matcher", "--database_path", db)
+    else:
+        run(colmap, "sequential_matcher", "--database_path", db, "--SequentialMatching.overlap", 25)
+
+    # the known model: ids as the database assigned them, poses world -> OpenCV camera
+    con = sqlite3.connect(db)
+    ids = dict(con.execute("SELECT name, image_id FROM images").fetchall())
+    cam_id = con.execute("SELECT camera_id FROM cameras").fetchone()[0]
+    con.close()
+    known = os.path.join(work, "known")
+    os.makedirs(known, exist_ok=True)
+    with open(os.path.join(known, "cameras.txt"), "w") as f:
+        f.write(f"{cam_id} PINHOLE {w} {h} {fx} {fy} {cx} {cy}\n")
+    with open(os.path.join(known, "images.txt"), "w") as f:
+        for name, p, *_ in items:
+            e = extrinsic(p.t, p.q)
+            q = quat_wxyz(e[:3, :3])
+            t = e[:3, 3]
+            f.write(f"{ids[name]} {q[0]} {q[1]} {q[2]} {q[3]} {t[0]} {t[1]} {t[2]} {cam_id} {name}\n\n")
+    open(os.path.join(known, "points3D.txt"), "w").close()
+    # camera centres in the scan frame: bundle adjustment has a free gauge (it drifts and
+    # rescales the whole model), so the result is put back onto these by a similarity
+    refs = os.path.join(work, "camera_centres.txt")
+    with open(refs, "w") as f:
+        for name, p, *_ in items:
+            f.write(f"{name} {p.t[0]} {p.t[1]} {p.t[2]}" + chr(10))
+
+    sparse = os.path.join(work, "sparse")
+    for k in range(2):
+        out = os.path.join(sparse, f"t{k}")
+        os.makedirs(out, exist_ok=True)
+        run(colmap, "point_triangulator", "--database_path", db, "--image_path", img_dir,
+            "--input_path", known if k == 0 else os.path.join(sparse, f"b{k - 1}"), "--output_path", out,
+            "--clear_points", 1, "--refine_intrinsics", 0)
+        ba = os.path.join(sparse, f"b{k}")
+        os.makedirs(ba, exist_ok=True)
+        log = run(colmap, "bundle_adjuster", "--input_path", out, "--output_path", ba,
+                  "--BundleAdjustment.refine_focal_length", 0, "--BundleAdjustment.refine_principal_point", 0,
+                  "--BundleAdjustment.refine_extra_params", 0)
+    final = os.path.join(sparse, "aligned")
+    os.makedirs(final, exist_ok=True)
+    run(colmap, "model_aligner", "--input_path", os.path.join(sparse, "b1"), "--output_path", final,
+        "--ref_images_path", refs, "--ref_is_gps", 0, "--alignment_type", "custom", "--alignment_max_error", 0.05)
+    stats = run(colmap, "model_analyzer", "--path", final)
+    for line in stats.splitlines():
+        if any(k in line for k in ("Registered images", "Points", "Mean reprojection", "Mean track")):
+            print("  " + line.split("]")[-1].strip())
+
+    dense = os.path.join(work, "dense")
+    run(colmap, "image_undistorter", "--image_path", img_dir, "--input_path", final, "--output_path", dense,
+        "--max_image_size", size)
+    run(colmap, "patch_match_stereo", "--workspace_path", dense, "--PatchMatchStereo.geom_consistency", 1,
+        "--PatchMatchStereo.max_image_size", size, "--PatchMatchStereo.window_radius", 5)
+    fused = os.path.join(work, "fused.ply")
+    run(colmap, "stereo_fusion", "--workspace_path", dense, "--output_path", fused,
+        "--StereoFusion.min_num_pixels", 3)
+    run(colmap, "poisson_mesher", "--input_path", fused, "--output_path", os.path.join(work, "poisson.ply"),
+        "--PoissonMeshing.trim", 6)
+    # the photometric maps are only an intermediate step of the geometric ones
+    stereo = os.path.join(dense, "stereo")
+    for sub in ("depth_maps", "normal_maps"):
+        for n in os.listdir(os.path.join(stereo, sub)):
+            if ".photometric." in n:
+                os.remove(os.path.join(stereo, sub, n))
+    print(f"done: {fused} and poisson.ply in {work}")
+
+
+if __name__ == "__main__":
+    main()

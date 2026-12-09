@@ -47,6 +47,21 @@ class Photo:
 
 
 @dataclass
+class FullPhoto:
+    """full-resolution camera frame (sensor orientation, like Photo)"""
+    ts: int
+    t: np.ndarray
+    q: np.ndarray
+    fx: float
+    fy: float
+    cx: float
+    cy: float
+    w: int
+    h: int
+    jpeg: bytes
+
+
+@dataclass
 class Scan:
     flags: int
     fov: float
@@ -55,6 +70,7 @@ class Scan:
     calib: list = field(default_factory=list)
     depth: list = field(default_factory=list)
     photos: list = field(default_factory=list)
+    full: list = field(default_factory=list)
 
     @property
     def depth_mode(self):
@@ -115,6 +131,11 @@ def load(path):
                     v = r.unpack("7f")
                     fx, fy, cx, cy, n = r.unpack("4fi")
                     scan.photos.append(Photo(ts, np.array(v[:3]), np.array(v[3:]), fx, fy, cx, cy, r.take(n)))
+                elif tag == b"H":
+                    ts, = r.unpack("q")
+                    v = r.unpack("7f")
+                    fx, fy, cx, cy, w, h, n = r.unpack("4f3i")
+                    scan.full.append(FullPhoto(ts, np.array(v[:3]), np.array(v[3:]), fx, fy, cx, cy, w, h, r.take(n)))
                 else:
                     raise ValueError(f"bad record {tag!r}")
         except EOFError:
@@ -124,7 +145,7 @@ def load(path):
 
 if __name__ == "__main__":
     s = load(sys.argv[1])
-    print(f"depth mode={s.depth_mode} fov={s.fov:.1f} tof={len(s.tof)} calib={len(s.calib)} depth={len(s.depth)} photos={len(s.photos)}")
+    print(f"depth mode={s.depth_mode} fov={s.fov:.1f} tof={len(s.tof)} calib={len(s.calib)} depth={len(s.depth)} photos={len(s.photos)} full={len(s.full)}")
     if s.depth:
         valid = np.mean([np.mean(d.depth & 0x1FFF > 0) for d in s.depth])
         conf = np.mean([np.mean(d.conf[d.depth > 0]) if (d.depth > 0).any() else 0 for d in s.depth])

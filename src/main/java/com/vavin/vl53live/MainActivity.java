@@ -39,6 +39,8 @@ public final class MainActivity extends Activity {
     static final int RAW_KEEP=5;
     // raw recording of the current scan and replay of a stored one
     private volatile RawScan.Writer raw;
+    private final FullPhotos fullPhotos = new FullPhotos(() -> raw);
+    private volatile int captureToken;
     private java.io.File replayFile;
     private volatile boolean replaying;
     private long finishedAt;
@@ -107,6 +109,7 @@ public final class MainActivity extends Activity {
     private DepthFrame previous;
     private ImageReader extraSink;
     private volatile boolean extraEnabled = true;
+    private volatile boolean fullEnabled = true;
     private volatile boolean pictureAf = true;
     private volatile long resultCount, arCount, emptyCount, missingCount, rawTimestamp, poseTimestamp, offsetNs;
     private volatile int inRange, approx, accepted, dropped;
@@ -722,6 +725,7 @@ public final class MainActivity extends Activity {
             lastMeshBuild = 0;
             lastPhotoTry = 0;
             photoCpu = photoGpu = photoMiss = 0;
+            fullPhotos.reset();
             photoState = "Нет кадров";
             neuralState = "Нейросеть: после завершения скана";
             showPhotos = true;
@@ -770,7 +774,7 @@ public final class MainActivity extends Activity {
         new Thread(() -> {
             boolean ok = w.finish();
             Log.i(TAG, "Raw scan " + w.file.getName() + " ok=" + ok + " tof=" + w.tof + " depth=" + w.depth + " photos=" + w.photos
-                + " skipped=" + w.skipped + " bytes=" + w.file.length());
+                + " full=" + w.full + " skipped=" + w.skipped + " bytes=" + w.file.length());
         }, "raw-close").start();
     }
     private void startReplay() {
@@ -971,11 +975,14 @@ public final class MainActivity extends Activity {
             pictureAf = true;
             autoRetries = 0;
             cameraStarted = 0;
+            captureToken = token;
             List<Surface> surfaces = new ArrayList<> (shared.getArCoreSurfaces());
             if (extraSink != null) {
                 extraSink.close();
                 extraSink = null;
             }
+            fullPhotos.close();
+            List<Surface> appSurfaces = new ArrayList<>();
             if (extraEnabled) {
                 CameraCharacteristics chars = getSystemService(CameraManager.class).getCameraCharacteristics(d.getId());
                 Integer orientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION);
@@ -1000,13 +1007,24 @@ public final class MainActivity extends Activity {
                     catch (IllegalStateException ignored) {
                     }
                 }, worker);
-                shared.setAppSurfaces(d.getId(), Collections.singletonList(extraSink.getSurface()));
+                appSurfaces.add(extraSink.getSurface());
                 surfaces.add(extraSink.getSurface());
             }
-            else shared.setAppSurfaces(d.getId(), Collections.emptyList());
+            // full-resolution stream: part of the session, but only filled by single requests
+            Surface full = null;
+            if (fullEnabled) {
+                Size fs = fullPhotos.choose(getSystemService(CameraManager.class).getCameraCharacteristics(d.getId())
+                    .get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP));
+                if (fs != null) {
+                    full = fullPhotos.open(fs);
+                    appSurfaces.add(full);
+                }
+            }
+            shared.setAppSurfaces(d.getId(), appSurfaces);
             CaptureRequest.Builder b = d.createCaptureRequest(CameraDevice.TEMPLATE_RECORD);
             activeBuilder = b;
             for (Surface s: surfaces) b.addTarget(s);
+            if (full != null) surfaces.add(full);
             try {
                 android.util.Range<Integer> target = ar.getCameraConfig().getFpsRange();
                 android.util.Range<Integer>[] avail
@@ -1058,7 +1076,13 @@ public final class MainActivity extends Activity {
                 public void onConfigureFailed(CameraCaptureSession s) {
                     s.close();
                     if (current(token)) {
-                        if (extraEnabled) {
+                        if (fullEnabled) {
+                            fullEnabled = fullPhotos.shrink();
+                            Log.w(TAG, "Session refused with full photos, " + (fullEnabled ? "trying a smaller stream": "turning them off"));
+                            cameraState = "Полноразмерные фото: повтор";
+                            configure(d, token);
+                        }
+                        else if (extraEnabled) {
                             extraEnabled = false;
                             cameraState = "YUV отклонён, повтор без YUV";
                             configure(d, token);
@@ -1124,6 +1148,7 @@ public final class MainActivity extends Activity {
                         extraSink.close();
                         extraSink = null;
                     }
+                    fullPhotos.close();
                     CameraConfig current = ar.getCameraConfig();
                     CameraConfig chosen = null;
                     for (CameraConfig opt:
@@ -1664,8 +1689,38 @@ public final class MainActivity extends Activity {
             poses.put(ts, p);
             trim(poses);
             if (depthMode) submitDepth(frame, c, reference, ts);
+            requestFullPhoto(c, reference, ts);
             drain();
         }
+    }
+    private void requestFullPhoto(com.google.ar.core.Camera c, Pose reference, long ts) {
+        CameraIntrinsics in = c.getImageIntrinsics();
+        int[] dim = in.getImageDimensions();
+        if (dim[0] <= 0 || dim[1] <= 0) return;
+        Pose rel = reference.inverse().compose(c.getPose());
+        float[] t = rel.getTranslation(), q = rel.getRotationQuaternion(), f = in.getFocalLength(), pp = in.getPrincipalPoint();
+        if (!fullPhotos.observe(ts, t, q, f[0], f[1], pp[0], pp[1], dim[0], dim[1], !imu.fast())) return;
+        int token = captureToken;
+        worker.post(() -> {
+            boolean ok = false;
+            CameraCaptureSession s = capture;
+            CaptureRequest.Builder b = activeBuilder;
+            Surface full = fullPhotos.surface();
+            if (s != null && b != null && full != null && current(token)) try {
+                b.addTarget(full);
+                // sensor orientation, like the intrinsics; the request settings only affect JPEG output
+                b.set(CaptureRequest.JPEG_ORIENTATION, 0);
+                b.set(CaptureRequest.JPEG_QUALITY, (byte) 95);
+                CaptureRequest r = b.build();
+                b.removeTarget(full);
+                s.capture(r, callback(token), worker);
+                ok = true;
+            }
+            catch (Exception e) {
+                Log.w(TAG, "Full photo request", e);
+            }
+            fullPhotos.requested(ts, t, q, ok);
+        });
     }
     private void capturePhoto(Frame frame, ArRenderer renderer) {
         if (!scanning || !overlaySafe || imu.fast()) return;
@@ -1723,7 +1778,7 @@ public final class MainActivity extends Activity {
                 if (w != null) w.photo(shot);
                 if (cpu) photoCpu++;
                 else photoGpu++;
-                photoState = "RGB: " + photos.size();
+                photoState = "RGB: " + photos.size() + (fullPhotos.count > 0 ? " • полные: " + fullPhotos.count: "");
             }
         }
     }
@@ -2106,6 +2161,7 @@ public final class MainActivity extends Activity {
                     extraSink.close();
                     extraSink = null;
                 }
+                fullPhotos.close();
                 activeBuilder = null;
                 afSwitching = false;
                 warmupStarted = false;
