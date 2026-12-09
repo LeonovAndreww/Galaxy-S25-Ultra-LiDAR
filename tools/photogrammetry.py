@@ -63,6 +63,59 @@ def frames(scan, small):
     return out
 
 
+def qmat(qw, qx, qy, qz):
+    return np.array([[1 - 2 * (qy * qy + qz * qz), 2 * (qx * qy - qz * qw), 2 * (qx * qz + qy * qw)],
+                     [2 * (qx * qy + qz * qw), 1 - 2 * (qx * qx + qz * qz), 2 * (qy * qz - qx * qw)],
+                     [2 * (qx * qz - qy * qw), 2 * (qy * qz + qx * qw), 1 - 2 * (qx * qx + qy * qy)]])
+
+
+def guard_poses(model, items, max_move=0.04, max_turn=2.0):
+    """Bundle adjustment with few, short tracks can wreck some poses (seen: half a metre).
+    ARCore is good to a few centimetres, so a refined pose that strays further is wrong: put
+    the ARCore pose back for it. Returns (photos reset, median shift in m); when most are
+    wrong the caller drops the refinement altogether."""
+    path = os.path.join(model, "images.txt")
+    lines = open(path).read().split(chr(10))
+    known = {name: extrinsic(p.t, p.q) for name, p, *_ in items}
+    shifts, out, reset, i = [], [], 0, 0
+    fixed = {}
+    while i < len(lines):
+        l = lines[i]
+        if l.startswith("#") or not l.strip():
+            out.append(l)
+            i += 1
+            continue
+        v = l.split()
+        r, t = qmat(*map(float, v[1:5])), np.array(list(map(float, v[5:8])))
+        e = known[v[9]]
+        move = np.linalg.norm(-r.T @ t - (-e[:3, :3].T @ e[:3, 3]))
+        turn = np.degrees(np.arccos(np.clip((np.trace(r @ e[:3, :3].T) - 1) / 2, -1, 1)))
+        shifts.append(move)
+        if move > max_move or turn > max_turn:
+            q = quat_wxyz(e[:3, :3])
+            v[1:8] = [repr(float(x)) for x in (*q, *e[:3, 3])]
+            fixed[v[0]] = v[1:8]
+            reset += 1
+        out.append(" ".join(v))
+        out.append(lines[i + 1] if i + 1 < len(lines) else "")
+        i += 2
+    open(path, "w").write(chr(10).join(out))
+    # COLMAP 4 keeps the pose in frames.txt too (one camera: frame pose = image pose)
+    frames = os.path.join(model, "frames.txt")
+    if os.path.exists(frames):
+        rows = []
+        for l in open(frames).read().split(chr(10)):
+            v = l.split()
+            if v and not l.startswith("#") and v[-1] in fixed and v[-3] == "CAMERA":
+                v[2:9] = fixed[v[-1]]
+            rows.append(" ".join(v) if v and not l.startswith("#") else l)
+        open(frames, "w").write(chr(10).join(rows))
+    for n in ("cameras.bin", "images.bin", "points3D.bin", "frames.bin", "rigs.bin"):
+        if os.path.exists(os.path.join(model, n)):
+            os.remove(os.path.join(model, n))
+    return reset, float(np.median(shifts))
+
+
 def looks_at(p, center, radius):
     cam = (center - p.t) @ rotation(p.q)
     z = -cam[2]
@@ -152,6 +205,19 @@ def main():
     os.makedirs(final, exist_ok=True)
     run(colmap, "model_aligner", "--input_path", os.path.join(sparse, "b1"), "--output_path", final,
         "--ref_images_path", refs, "--ref_is_gps", 0, "--alignment_type", "custom", "--alignment_max_error", 0.05)
+    # refined poses as text, for texture.py --colmap
+    run(colmap, "model_converter", "--input_path", final, "--output_path", final, "--output_type", "TXT")
+    reset, shift = guard_poses(final, items)
+    print(f"  refined poses moved {shift * 1000:.0f} mm (median), {reset} of {len(items)} reset to ARCore")
+    if reset > len(items) * 0.3:
+        # too few shared features to refine (e.g. a scan walked past instead of circled):
+        # keep the ARCore poses with the points triangulated from them
+        print("  refinement unreliable, using ARCore poses as they are")
+        run(colmap, "model_converter", "--input_path", os.path.join(sparse, "t0"), "--output_path", final,
+            "--output_type", "TXT")
+        for n in ("cameras.bin", "images.bin", "points3D.bin", "frames.bin", "rigs.bin"):
+            if os.path.exists(os.path.join(final, n)):
+                os.remove(os.path.join(final, n))
     stats = run(colmap, "model_analyzer", "--path", final)
     for line in stats.splitlines():
         if any(k in line for k in ("Registered images", "Points", "Mean reprojection", "Mean track")):

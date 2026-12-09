@@ -48,7 +48,7 @@ def correct(ts_list, T_list, ts, t, q):
 
 def apply(scan, path):
     ts_list, T_list = load_poses(path)
-    for items in (scan.depth, scan.photos, scan.tof):
+    for items in (scan.depth, scan.photos, scan.tof, getattr(scan, "full", [])):
         for f in items:
             f.t, f.q = correct(ts_list, T_list, f.ts, f.t, f.q)
     return scan
