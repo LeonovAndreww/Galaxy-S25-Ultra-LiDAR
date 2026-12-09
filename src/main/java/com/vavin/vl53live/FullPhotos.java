@@ -27,7 +27,9 @@ import java.util.function.Supplier;
  */
 final class FullPhotos {
     private static final String TAG = "VL53TableScan";
-    static final long MIN_INTERVAL_NS = 700_000_000L;
+    static final long MIN_INTERVAL_NS = 1_000_000_000L;
+    /** about 5 MB each: 300 keep a long scan near 1.5 GB */
+    static final int MAX_PHOTOS = 300;
     static final float MIN_MOVE_M = .04f, MIN_TURN_DEG = 6;
     private static final int MAX_AREA = 4080 * 3060;
 
@@ -113,7 +115,7 @@ final class FullPhotos {
         synchronized (poses) { poses.put(ts, v); }
         if (pending && ts - requestedAt < 2_000_000_000L) return;
         pending = false;
-        if (!steady || ts - lastTs < MIN_INTERVAL_NS) return;
+        if (!steady || count >= MAX_PHOTOS || ts - lastTs < MIN_INTERVAL_NS) return;
         if (lastT != null) {
             float dx = t[0] - lastT[0], dy = t[1] - lastT[1], dz = t[2] - lastT[2];
             float move = (float) Math.sqrt(dx * dx + dy * dy + dz * dz);
