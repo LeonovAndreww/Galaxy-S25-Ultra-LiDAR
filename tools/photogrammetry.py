@@ -116,6 +116,102 @@ def guard_poses(model, items, max_move=0.04, max_turn=2.0):
     return reset, float(np.median(shifts))
 
 
+def read_poses(model):
+    """name -> (R camera_from_world, centre) of a text model"""
+    out = {}
+    lines = [l for l in open(os.path.join(model, "images.txt")) if not l.startswith("#")]
+    for l in lines[::2]:
+        v = l.split()
+        if len(v) < 10:
+            continue
+        r = qmat(*map(float, v[1:5]))
+        out[v[9]] = (r, -r.T @ np.array(list(map(float, v[5:8]))))
+    return out
+
+
+def similarity(model, items, tol=0.03, max_turn=5.0):
+    """Scale, rotation and shift that put a structure-from-motion model onto the ARCore poses.
+    COLMAP's model_aligner uses camera centres only: when the photos were taken along a line
+    or a flat arc that leaves a tilt about it free (seen: 16 degrees). The camera orientations
+    pin the rotation down, ARCore's gravity especially, so the rotation is the robust mean of
+    the per-photo ones and only scale and shift come from centres, by RANSAC over pairs.
+    Returns (s, M, t, inlier names)."""
+    sfm = read_poses(model)
+    names = [name for name, *_ in items if name in sfm]
+    known = {name: extrinsic(p.t, p.q) for name, p, *_ in items}
+    Ms = np.array([known[n][:3, :3].T @ sfm[n][0] for n in names])
+    A = np.array([sfm[n][1] for n in names])
+    B = np.array([-known[n][:3, :3].T @ known[n][:3, 3] for n in names])
+    keep = np.ones(len(names), bool)
+    for _ in range(3):
+        u, _, vt = np.linalg.svd(Ms[keep].sum(0))
+        M = u @ np.diag([1, 1, np.linalg.det(u @ vt)]) @ vt
+        turn = np.degrees(np.arccos(np.clip((np.einsum("ij,nij->n", M, Ms) - 1) / 2, -1, 1)))
+        keep = turn < max(max_turn, np.median(turn) * 1.5)
+    Am = A @ M.T
+    best, best_in = None, np.zeros(len(names), bool)
+    rng = np.random.default_rng(0)
+    for _ in range(2000):
+        i, j = rng.choice(len(names), 2, replace=False)
+        db, da = np.linalg.norm(B[i] - B[j]), np.linalg.norm(Am[i] - Am[j])
+        if db < 0.05 or da < 1e-9:
+            continue
+        sc = db / da
+        t = B[i] - sc * Am[i]
+        inl = (np.linalg.norm(sc * Am + t - B, axis=1) < tol) & keep
+        if inl.sum() > best_in.sum():
+            best, best_in = (sc, t), inl
+    if best is None or best_in.sum() < 3:
+        return None
+    a, b = Am[best_in], B[best_in]
+    am, bm = a.mean(0), b.mean(0)
+    sc = float(np.sum((a - am) * (b - bm)) / np.sum((a - am) ** 2))
+    t = bm - sc * am
+    err = np.linalg.norm(sc * Am + t - B, axis=1)
+    inl = (err < tol) & keep
+    print(f"  aligned to ARCore: {inl.sum()} of {len(names)} photos within {tol * 1000:.0f} mm, "
+          f"median {np.median(err[inl]) * 1000:.0f} mm")
+    return sc, M, t, {n for n, k in zip(names, inl) if k}
+
+
+def sfm_model(colmap, db, img_dir, sparse, refs, n, items, min_share=0.5):
+    """Poses from the photos themselves. Dense stereo at 12 MP needs poses right to a pixel,
+    which ARCore (centimetres) is not, and refining ARCore poses in a bundle adjustment breaks
+    when features are tracked over only two or three photos. Incremental structure from
+    motion builds its own consistent model; the largest one is scaled and placed onto the
+    ARCore camera centres. Returns its path, or None if it covers too few photos."""
+    out = os.path.join(sparse, "sfm")
+    os.makedirs(out, exist_ok=True)
+    run(colmap, "mapper", "--database_path", db, "--image_path", img_dir, "--output_path", out,
+        "--Mapper.ba_refine_focal_length", 0, "--Mapper.ba_refine_principal_point", 0,
+        "--Mapper.ba_refine_extra_params", 0)
+    best, count = None, 0
+    for m in sorted(os.listdir(out)):
+        stats = run(colmap, "model_analyzer", "--path", os.path.join(out, m))
+        for line in stats.splitlines():
+            if "Registered images" in line:
+                k = int(line.split(":")[-1])
+                if k > count:
+                    best, count = os.path.join(out, m), k
+    print(f"  structure from motion: {count} of {n} photos in the largest model")
+    if best is None or count < max(3, n * min_share):
+        return None
+    run(colmap, "model_converter", "--input_path", best, "--output_path", best, "--output_type", "TXT")
+    sim = similarity(best, items)
+    if sim is None or len(sim[3]) < max(3, n * 0.25):
+        return None
+    sc, M, t, _ = sim
+    q = quat_wxyz(M)
+    transform = os.path.join(sparse, "to_arcore.txt")
+    with open(transform, "w") as f:
+        f.write(" ".join(repr(float(x)) for x in (sc, *q, *t)) + chr(10))
+    final = os.path.join(sparse, "aligned")
+    os.makedirs(final, exist_ok=True)
+    run(colmap, "model_transformer", "--input_path", best, "--output_path", final, "--transform_path", transform)
+    run(colmap, "model_converter", "--input_path", final, "--output_path", final, "--output_type", "TXT")
+    return final
+
+
 def looks_at(p, center, radius):
     cam = (center - p.t) @ rotation(p.q)
     z = -cam[2]
@@ -190,34 +286,37 @@ def main():
             f.write(f"{name} {p.t[0]} {p.t[1]} {p.t[2]}" + chr(10))
 
     sparse = os.path.join(work, "sparse")
-    for k in range(2):
-        out = os.path.join(sparse, f"t{k}")
-        os.makedirs(out, exist_ok=True)
-        run(colmap, "point_triangulator", "--database_path", db, "--image_path", img_dir,
-            "--input_path", known if k == 0 else os.path.join(sparse, f"b{k - 1}"), "--output_path", out,
-            "--clear_points", 1, "--refine_intrinsics", 0)
-        ba = os.path.join(sparse, f"b{k}")
-        os.makedirs(ba, exist_ok=True)
-        log = run(colmap, "bundle_adjuster", "--input_path", out, "--output_path", ba,
-                  "--BundleAdjustment.refine_focal_length", 0, "--BundleAdjustment.refine_principal_point", 0,
-                  "--BundleAdjustment.refine_extra_params", 0)
-    final = os.path.join(sparse, "aligned")
-    os.makedirs(final, exist_ok=True)
-    run(colmap, "model_aligner", "--input_path", os.path.join(sparse, "b1"), "--output_path", final,
-        "--ref_images_path", refs, "--ref_is_gps", 0, "--alignment_type", "custom", "--alignment_max_error", 0.05)
-    # refined poses as text, for texture.py --colmap
-    run(colmap, "model_converter", "--input_path", final, "--output_path", final, "--output_type", "TXT")
-    reset, shift = guard_poses(final, items)
-    print(f"  refined poses moved {shift * 1000:.0f} mm (median), {reset} of {len(items)} reset to ARCore")
-    if reset > len(items) * 0.3:
-        # too few shared features to refine (e.g. a scan walked past instead of circled):
-        # keep the ARCore poses with the points triangulated from them
-        print("  refinement unreliable, using ARCore poses as they are")
-        run(colmap, "model_converter", "--input_path", os.path.join(sparse, "t0"), "--output_path", final,
-            "--output_type", "TXT")
-        for n in ("cameras.bin", "images.bin", "points3D.bin", "frames.bin", "rigs.bin"):
-            if os.path.exists(os.path.join(final, n)):
-                os.remove(os.path.join(final, n))
+    final = sfm_model(colmap, db, img_dir, sparse, refs, len(items), items)
+    if final is None:
+        print("  structure from motion failed, refining the ARCore poses instead")
+        for k in range(2):
+            out = os.path.join(sparse, f"t{k}")
+            os.makedirs(out, exist_ok=True)
+            run(colmap, "point_triangulator", "--database_path", db, "--image_path", img_dir,
+                "--input_path", known if k == 0 else os.path.join(sparse, f"b{k - 1}"), "--output_path", out,
+                "--clear_points", 1, "--refine_intrinsics", 0)
+            ba = os.path.join(sparse, f"b{k}")
+            os.makedirs(ba, exist_ok=True)
+            log = run(colmap, "bundle_adjuster", "--input_path", out, "--output_path", ba,
+                      "--BundleAdjustment.refine_focal_length", 0, "--BundleAdjustment.refine_principal_point", 0,
+                      "--BundleAdjustment.refine_extra_params", 0)
+        final = os.path.join(sparse, "aligned")
+        os.makedirs(final, exist_ok=True)
+        run(colmap, "model_aligner", "--input_path", os.path.join(sparse, "b1"), "--output_path", final,
+            "--ref_images_path", refs, "--ref_is_gps", 0, "--alignment_type", "custom", "--alignment_max_error", 0.05)
+        # refined poses as text, for texture.py --colmap
+        run(colmap, "model_converter", "--input_path", final, "--output_path", final, "--output_type", "TXT")
+        reset, shift = guard_poses(final, items)
+        print(f"  refined poses moved {shift * 1000:.0f} mm (median), {reset} of {len(items)} reset to ARCore")
+        if reset > len(items) * 0.3:
+            # too few shared features to refine (e.g. a scan walked past instead of circled):
+            # keep the ARCore poses with the points triangulated from them
+            print("  refinement unreliable, using ARCore poses as they are")
+            run(colmap, "model_converter", "--input_path", os.path.join(sparse, "t0"), "--output_path", final,
+                "--output_type", "TXT")
+            for n in ("cameras.bin", "images.bin", "points3D.bin", "frames.bin", "rigs.bin"):
+                if os.path.exists(os.path.join(final, n)):
+                    os.remove(os.path.join(final, n))
     stats = run(colmap, "model_analyzer", "--path", final)
     for line in stats.splitlines():
         if any(k in line for k in ("Registered images", "Points", "Mean reprojection", "Mean track")):

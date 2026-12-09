@@ -1,9 +1,13 @@
 """Bake a texture atlas for a mesh from the photos of a raw scan.
 
     python tools/texture.py scan.s25raw mesh.ply out_prefix [--faces 150000] [--size 4096] [--photos 160] [--poses poses.npz]
-        [--small] [--downscale 2] [--colmap workdir/sparse/aligned]
+        [--small] [--downscale N] [--colmap workdir/sparse/aligned [--agree 0.03]]
 
-Uses the scan's full-resolution photos when it has them (4080x3060, read at 1/--downscale),
+--colmap takes the photo poses photogrammetry.py refined (right for its own mesh). With --agree,
+only refined poses within that many metres (and 3 degrees) of ARCore are taken: right for a mesh
+built from ARCore depth, when part of the photogrammetry model sits elsewhere.
+
+Uses the scan's full-resolution photos when it has them (read at about 2000 px wide),
 otherwise, or with --small, the 512x384 texture photos.
 
 Writes out_prefix.obj / .mtl / .png (UV atlas) and out_prefix_atlas.ply-free preview data.
@@ -225,12 +229,24 @@ def main():
         refined = colmap_poses(option("--colmap", ""))
         names = [f"f{i:04d}.jpg" for i in range(len(scan.full))] if scan.full and "--small" not in sys.argv             else [f"p{i:04d}.jpg" for i in range(len(scan.photos))]
         items = scan.full if names[0].startswith("f") else scan.photos
+        from compare_depth import rotation
+        agree = option("--agree", 0.0)
+        used = 0
         for name, p in zip(names, items):
-            if name in refined:
-                p.t, p.q = refined[name]
-        print(f"{sum(n in refined for n in names)} photos with refined poses", flush=True)
+            if name not in refined:
+                continue
+            t, q = refined[name]
+            if agree:
+                r = rotation(q).T @ rotation(p.q)
+                turn = np.degrees(np.arccos(np.clip((np.trace(r) - 1) / 2, -1, 1)))
+                if np.linalg.norm(t - p.t) > agree or turn > 3:
+                    continue
+            p.t, p.q = t, q
+            used += 1
+        print(f"{used} photos with refined poses", flush=True)
     if scan.full and "--small" not in sys.argv:
-        k = option("--downscale", 2)
+        # work at about 2000 px wide: sharper than any texel of the atlas needs
+        k = option("--downscale", max(1, round(scan.full[0].w / 2040)))
         # choose on thumbnails, then decode only the chosen photos at working size
         thumbs = []
         for p in scan.full:

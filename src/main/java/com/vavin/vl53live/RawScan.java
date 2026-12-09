@@ -42,6 +42,9 @@ final class RawScan {
         private final DataOutputStream out;
         private final ExecutorService io = Executors.newSingleThreadExecutor(r -> new Thread(r, "raw-scan"));
         private final AtomicInteger pending = new AtomicInteger();
+        /** full photos waiting for the disk, in bytes: 48 of them would be 240 MB of heap */
+        private final java.util.concurrent.atomic.AtomicLong pendingFull = new java.util.concurrent.atomic.AtomicLong();
+        private static final long MAX_PENDING_FULL = 24L << 20;
         private final PhotoCodec codec;
         private volatile boolean failed, closed;
         volatile int tof, depth, photos, full, skipped;
@@ -49,7 +52,11 @@ final class RawScan {
         Writer(File file, int flags, float fov, PhotoCodec codec) throws IOException {
             this.file = file;
             this.codec = codec;
-            out = new DataOutputStream(new BufferedOutputStream(new GZIPOutputStream(new FileOutputStream(file), 1 << 16), 1 << 16));
+            // fastest deflate level: JPEGs barely compress anyway, and the default level costs a
+            // core (and heat) for every 5 MB full-resolution photo
+            out = new DataOutputStream(new BufferedOutputStream(new GZIPOutputStream(new FileOutputStream(file), 1 << 16) {
+                { def.setLevel(Deflater.BEST_SPEED); }
+            }, 1 << 16));
             out.writeUTF(MAGIC);
             out.writeInt(VERSION);
             out.writeInt(flags);
@@ -126,6 +133,8 @@ final class RawScan {
         /** A full-resolution camera frame, already JPEG: for photogrammetry on a PC. */
         void fullPhoto(long ts, float[] t, float[] q, float fx, float fy, float cx, float cy, int w, int h, byte[] jpeg) {
             float[] tt = t.clone(), qq = q.clone();
+            if (pendingFull.get() + jpeg.length > MAX_PENDING_FULL) { skipped++; return; }
+            pendingFull.addAndGet(jpeg.length);
             if (submit(o -> {
                 o.writeByte(FULL);
                 o.writeLong(ts);
@@ -133,8 +142,10 @@ final class RawScan {
                 o.writeFloat(fx); o.writeFloat(fy); o.writeFloat(cx); o.writeFloat(cy);
                 o.writeInt(w); o.writeInt(h);
                 o.writeInt(jpeg.length);
-                o.write(jpeg);
+                try { o.write(jpeg); }
+                finally { pendingFull.addAndGet(-jpeg.length); }
             }, true)) full++;
+            else pendingFull.addAndGet(-jpeg.length);
         }
         /** Finishes the file. Returns false if anything failed (the partial file is deleted). */
         boolean finish() {

@@ -2099,6 +2099,17 @@ public final class MainActivity extends Activity {
         if (ok[0] == 0) Log.e(TAG, "Shader: " + GLES20.glGetShaderInfoLog(s));
         return s;
     }
+    @Override public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        // the system is about to kill apps for memory, the foreground one last: drop the
+        // heaviest optional part (12 MP photos) so the scan itself survives
+        // (higher levels such as UI_HIDDEN only mean the app went to the background)
+        if ((level == TRIM_MEMORY_RUNNING_LOW || level == TRIM_MEMORY_RUNNING_CRITICAL) && !fullPhotos.lowMemory) {
+            fullPhotos.lowMemory = true;
+            Log.w(TAG, "Memory running low (level " + level + "): full-resolution photos paused");
+        }
+    }
+
     @Override protected void onPause() {
         resumed = false;
         imu.stop();

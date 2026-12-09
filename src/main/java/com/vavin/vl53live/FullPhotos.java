@@ -28,10 +28,14 @@ import java.util.function.Supplier;
 final class FullPhotos {
     private static final String TAG = "VL53TableScan";
     static final long MIN_INTERVAL_NS = 1_000_000_000L;
-    /** about 5 MB each: 300 keep a long scan near 1.5 GB */
+    /** about 4 MB each at 10 MP: 300 keep a long scan near 1.2 GB */
     static final int MAX_PHOTOS = 300;
     static final float MIN_MOVE_M = .04f, MIN_TURN_DEG = 6;
-    private static final int MAX_AREA = 4080 * 3060;
+    /** ARCore's repeating request makes the camera encode this stream on every frame, 30 times
+     *  a second, which heats the phone and eats memory bandwidth. The S25 Ultra offers 12, 10
+     *  and then 2.8 MP at 30 fps; 10 MP is still more than the PC uses (stereo at 1600 px,
+     *  textures at ~2000 px) and costs a fifth less than 12 MP */
+    private static final int MAX_AREA = 3648 * 2736;
 
     private final Supplier<RawScan.Writer> raw;
     private final LinkedHashMap<Long, float[]> poses = new LinkedHashMap<Long, float[]>() {
@@ -43,6 +47,8 @@ final class FullPhotos {
     private ImageReader reader;
     private Size size;
     private volatile boolean pending;
+    /** set when Android reports memory is running low: the app is then next in line to be killed */
+    volatile boolean lowMemory;
     private volatile long requestedAt;
     private float[] lastT, lastQ;
     private long lastTs;
@@ -101,6 +107,7 @@ final class FullPhotos {
         lastT = lastQ = null;
         lastTs = 0;
         count = missed = 0;
+        lowMemory = false;
         pending = false;
     }
 
@@ -113,6 +120,7 @@ final class FullPhotos {
         float sx = size.getWidth() / (float) w, sy = size.getHeight() / (float) h;
         float[] v = {t[0], t[1], t[2], q[0], q[1], q[2], q[3], fx * sx, fy * sy, (cx + .5f) * sx - .5f, (cy + .5f) * sy - .5f};
         synchronized (poses) { poses.put(ts, v); }
+        if (lowMemory) { pending = false; return; }
         if (pending && ts - requestedAt < 2_000_000_000L) return;
         pending = false;
         if (!steady || count >= MAX_PHOTOS || ts - lastTs < MIN_INTERVAL_NS) return;

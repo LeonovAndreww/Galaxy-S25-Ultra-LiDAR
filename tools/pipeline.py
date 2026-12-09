@@ -118,7 +118,8 @@ def main():
         print("== photogrammetry skipped (no --colmap)", flush=True)
 
     extra = ["--poses", poses] + (["--colmap", refined] if refined else [])
-    step("texture", src, mesh, os.path.join(out, "room"), "--faces", faces, *extra)
+    step("texture", src, mesh, os.path.join(out, "room"), "--faces", faces, *extra,
+         *(["--agree", 0.03] if refined else []))
     if refined:
         step("texture", src, os.path.join(out, "object.ply"), os.path.join(out, "object"),
              "--faces", 300000, "--size", 8192, *extra)
