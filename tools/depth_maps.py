@@ -37,8 +37,7 @@ def arcore_prompt(scan, p, depth_ts, scale, w, h):
     near = [k for k in np.argsort(np.abs(depth_ts - p.ts))[:3] if abs(depth_ts[k] - p.ts) < 300_000_000 and k % 10 != 5]
     if not near:
         return None, None
-    u, v, z = project(p, np.concatenate([depth_points(scan.depth[k]) for k in near]), w, h)
-    z = z * scale
+    u, v, z = project(p, np.concatenate([depth_points(scan.depth[k], scale=scale) for k in near]), w, h)
     img = np.zeros((h, w), np.float32)
     ui, vi = u.astype(int), v.astype(int)
     order = np.argsort(-z)  # nearest written last wins

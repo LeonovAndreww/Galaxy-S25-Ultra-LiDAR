@@ -15,6 +15,7 @@ import time
 import numpy as np
 from PIL import Image
 
+from calibration import depth_scale
 from camera_rotation import rotation
 import s25raw
 
@@ -22,10 +23,10 @@ MEAN = np.array([0.485, 0.456, 0.406], np.float32)
 STD = np.array([0.229, 0.224, 0.225], np.float32)
 
 
-def depth_points(d, min_conf=60):
-    """World points of confident raw ARCore depth (camera looks along -z, y up)."""
+def depth_points(d, min_conf=60, *, scale=1.0):
+    """Back-project metric depths along the source rays before moving them to world space."""
     v, u = np.nonzero((d.depth > 0) & (d.conf >= min_conf))
-    z = d.depth[v, u].astype(np.float32) * 0.001
+    z = d.depth[v, u].astype(np.float32) * (0.001 * scale)
     keep = (z > 0.12) & (z < 3)
     u, v, z = u[keep], v[keep], z[keep]
     cam = np.stack([(u + 0.5 - d.cx) / d.fx * z, -(v + 0.5 - d.cy) / d.fy * z, -z], 1)
@@ -85,6 +86,7 @@ def fit(d, z):
 
 def main():
     scan = s25raw.load(sys.argv[1])
+    scale = depth_scale(scan.calib)
     nets = {}
     for arg in sys.argv[2:]:
         name, path = arg.split("=", 1)
@@ -99,7 +101,7 @@ def main():
         h, w = rgb.shape[:2]
         # ARCore depth around the photo, up to 3 frames, gives the reference points
         near = np.argsort(np.abs(depth_ts - photo.ts))[:3]
-        world = [depth_points(scan.depth[k]) for k in near if abs(depth_ts[k] - photo.ts) < 300_000_000]
+        world = [depth_points(scan.depth[k], scale=scale) for k in near if abs(depth_ts[k] - photo.ts) < 300_000_000]
         if not world:
             continue
         u, v, z = project(photo, np.concatenate(world), w, h)

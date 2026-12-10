@@ -201,10 +201,10 @@ def run_guided(scan, photos, images, out, names, scale, finish):
                     if abs(depth_ts[k] - p.ts) < 300_000_000 and k % 10 != 5]
             if not near:
                 continue
-            u, v, z = project(p, np.concatenate([depth_points(scan.depth[k]) for k in near]), w, h)
+            u, v, z = project(p, np.concatenate([depth_points(scan.depth[k], scale=scale) for k in near]), w, h)
             if len(z) < 300:
                 continue
-            d = guided_depth(pred, u, v, z * scale, w, h)
+            d = guided_depth(pred, u, v, z, w, h)
             if d is None:
                 continue
             d[edges(d, 0.03)] = 0
@@ -295,12 +295,12 @@ def main():
             if not near:
                 continue
             if i not in pts_cache:
-                world = np.concatenate([depth_points(scan.depth[k]) for k in near])
+                world = np.concatenate([depth_points(scan.depth[k], scale=scale) for k in near])
                 pts_cache[i] = project(p, world, w, h)
             u, v, z = pts_cache[i]
             if len(z) < 300:
                 continue
-            a, b = fit(sample(pred, u, v, w, h), z * scale)
+            a, b = fit(sample(pred, u, v, w, h), z)
             full = np.asarray(Image.fromarray(pred).resize((w, h), Image.BILINEAR))
             inv = a * full + b
             depth = np.where(inv > 0.2, 1 / np.maximum(inv, 1e-3), 0).astype(np.float32)
