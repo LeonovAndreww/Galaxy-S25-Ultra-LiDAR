@@ -17,3 +17,6 @@ report*.txt
 # Local test output
 out/
 test-build/
+
+# Python bytecode
+__pycache__/

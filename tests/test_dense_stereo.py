@@ -1,0 +1,86 @@
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+import numpy as np
+
+TOOLS = Path(__file__).resolve().parents[1] / "tools"
+sys.path.insert(0, str(TOOLS))
+import dense_stereo
+
+
+def write_map(path, values, width=2, height=2):
+    path.write_bytes(f"{width}&{height}&1&".encode() + np.array(values, dtype="<f4").tobytes())
+
+
+class DenseStereoTest(unittest.TestCase):
+    def test_compare_reports_map_coverage_and_missing_names_without_cuda(self):
+        with TemporaryDirectory() as tmp:
+            dense = Path(tmp)
+            stereo = dense / "stereo"
+            depth = stereo / "depth_maps"
+            normal = stereo / "normal_maps"
+            depth.mkdir(parents=True)
+            normal.mkdir()
+            (stereo / "fusion.cfg").write_text("# selected images\na.jpg\nb.jpg\n", encoding="utf-8")
+            for kind, values in [("photometric", [1, 2, 3, 4]), ("geometric", [1, 0, -1, np.nan])]:
+                name = f"a.jpg.{kind}.bin"
+                write_map(depth / name, values)
+                (normal / name).touch()
+            write_map(depth / "b.jpg.geometric.bin", [1, 1, 1, 1])  # missing normals
+            result = subprocess.run([sys.executable, str(TOOLS / "dense_stereo.py"), str(dense)],
+                                    check=True, capture_output=True, text=True)
+            self.assertIn("4 valid depth samples", result.stdout)
+            self.assertIn("1 valid depth samples", result.stdout)
+            self.assertIn("b.jpg", result.stdout)
+
+    def test_rejects_truncated_depth_map(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "truncated.bin"
+            write_map(path, [0])
+            with self.assertRaisesRegex(ValueError, "size"):
+                dense_stereo.read_coverage(path)
+
+    def test_fusion_uses_explicit_input_and_thresholds(self):
+        with TemporaryDirectory() as tmp:
+            output = Path(tmp) / "result.ply"
+            output_data = b"ply\nformat binary_little_endian 1.0\nelement vertex 18\nend_header\n"
+
+            def runner(_colmap, *args, log=None):
+                self.assertIn("--input_type", args)
+                self.assertEqual(args[args.index("--input_type") + 1], "photometric")
+                self.assertEqual(args[args.index("--StereoFusion.min_num_pixels") + 1], 2)
+                self.assertEqual(args[args.index("--StereoFusion.max_depth_error") + 1], 0.02)
+                self.assertEqual(args[args.index("--StereoFusion.max_normal_error") + 1], 20)
+                self.assertEqual(log, Path(tmp) / "result.fusion.log")
+                output.write_bytes(output_data)
+
+            with patch.object(dense_stereo, "run_colmap", side_effect=runner):
+                self.assertEqual(dense_stereo.fuse("colmap", tmp, output, input_type="photometric",
+                                                   min_support=2, max_depth_error=0.02,
+                                                   max_normal_error=20), 18)
+                with self.assertRaisesRegex(SystemExit, "already exists"):
+                    dense_stereo.fuse("colmap", tmp, output)
+            self.assertEqual(output.read_bytes(), output_data)
+
+    def test_empty_fusion_does_not_run_poisson_and_depth_range_reaches_patchmatch(self):
+        with TemporaryDirectory() as tmp:
+            with (patch.object(dense_stereo, "run_colmap") as run,
+                  patch.object(dense_stereo, "report_coverage"),
+                  patch.object(dense_stereo, "fuse", return_value=0)):
+                with self.assertRaisesRegex(SystemExit, "Poisson skipped"):
+                    dense_stereo.run_dense("colmap", tmp, "images", "model", 1600,
+                                           profile="weak-texture", depth_range=(0.2, 0.7))
+            self.assertEqual([call.args[1] for call in run.call_args_list],
+                             ["image_undistorter", "patch_match_stereo"])
+            stereo = run.call_args.args
+            for flag, value in [("window_radius", 9), ("geom_consistency", 1),
+                                ("depth_min", 0.2), ("depth_max", 0.7)]:
+                self.assertEqual(stereo[stereo.index(f"--PatchMatchStereo.{flag}") + 1], value)
+
+
+if __name__ == "__main__":
+    unittest.main()

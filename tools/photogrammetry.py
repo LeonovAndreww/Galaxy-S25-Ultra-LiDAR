@@ -4,41 +4,24 @@
         [--poses poses.npz] [--center x,y,z --radius 0.4] [--size 1600] [--max-images 150] [--small]
 
 Uses the full-resolution photos of the scan (or, with --small or when there are none, the
-512x384 texture photos). ARCore already knows where every photo was taken, so COLMAP skips
-the fragile pose search: it matches features, triangulates them from those poses, refines
-poses and points in a bundle adjustment (ARCore is off by centimetres, stereo needs pixels),
-computes a depth map per photo on the GPU and fuses them into a point cloud and a mesh.
+512x384 texture photos). COLMAP fits a sparse model from feature tracks and aligns it
+to ARCore, falling back to triangulation from recorded poses if necessary. PatchMatch
+estimates dense depth on the GPU, then the PC fuses it and builds a mesh.
 --center/--radius keep only photos looking at a small object, which also bounds disk use.
 """
+import argparse
 import io
 import os
 import sqlite3
-import subprocess
-import sys
-import time
 
 import numpy as np
 from PIL import Image
 
 import s25raw
 from compare_depth import rotation
+from dense_stereo import add_dense_options, run_colmap as run, run_dense, validate_dense_options
 from reconstruct import CROP, extrinsic
 from scan_workspace import create_output
-
-
-def option(name, default):
-    return type(default)(sys.argv[sys.argv.index(name) + 1]) if name in sys.argv else default
-
-
-def run(colmap, *args):
-    t0 = time.time()
-    cmd = [colmap, *[str(a) for a in args]]
-    r = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
-    if r.returncode:
-        print(r.stdout[-3000:], r.stderr[-3000:])
-        raise SystemExit(f"{args[0]} failed")
-    print(f"  {args[0]} {time.time() - t0:.0f}s", flush=True)
-    return r.stdout + r.stderr
 
 
 def quat_wxyz(r):
@@ -230,22 +213,39 @@ def looks_at(p, center, radius):
 
 
 def main():
-    src, work = sys.argv[1], sys.argv[2]
-    colmap = option("--colmap", "colmap")
-    size = option("--size", 1600)
-    max_images = option("--max-images", 150)
-    small = "--small" in sys.argv
-    scan = s25raw.load(src)
-    if "--poses" in sys.argv:
+    parser = argparse.ArgumentParser(description="Reconstruct a scan with COLMAP")
+    parser.add_argument("scan")
+    parser.add_argument("work")
+    parser.add_argument("--colmap", default="colmap")
+    parser.add_argument("--size", type=int, default=1600)
+    parser.add_argument("--max-images", type=int, default=150)
+    parser.add_argument("--small", action="store_true")
+    parser.add_argument("--poses")
+    parser.add_argument("--center", help="Only use photos looking towards world X,Y,Z")
+    parser.add_argument("--radius", type=float, default=0.4)
+    add_dense_options(parser)
+    args = parser.parse_args()
+    validate_dense_options(parser, args)
+    if args.size <= 0 or args.max_images < 3:
+        parser.error("--size must be positive and --max-images at least 3")
+    work, colmap, small = args.work, args.colmap, args.small
+    scan = s25raw.load(args.scan)
+    if args.poses:
         import refine_poses
-        refine_poses.apply(scan, option("--poses", ""))
+        refine_poses.apply(scan, args.poses)
     items = frames(scan, small)
-    if "--center" in sys.argv:
-        center = np.array([float(v) for v in option("--center", "").split(",")])
-        radius = option("--radius", 0.4)
-        items = [it for it in items if looks_at(it[1], center, radius)]
-    if len(items) > max_images:
-        items = [items[int(i)] for i in np.linspace(0, len(items) - 1, max_images)]
+    if args.center:
+        try:
+            center = np.array([float(v) for v in args.center.split(",")])
+        except ValueError:
+            parser.error("--center must be finite world X,Y,Z")
+        if center.shape != (3,) or not np.isfinite(center).all():
+            parser.error("--center must be finite world X,Y,Z")
+        if not (0 < args.radius < np.inf):
+            parser.error("--radius must be positive and finite")
+        items = [it for it in items if looks_at(it[1], center, args.radius)]
+    if len(items) > args.max_images:
+        items = [items[int(i)] for i in np.linspace(0, len(items) - 1, args.max_images)]
     print(f"{len(items)} photos ({'full resolution' if scan.full and not small else '512x384'})")
     if len(items) < 3:
         raise SystemExit("not enough photos")
@@ -326,28 +326,14 @@ def main():
             for n in ("cameras.bin", "images.bin", "points3D.bin", "frames.bin", "rigs.bin"):
                 if os.path.exists(os.path.join(final, n)):
                     os.remove(os.path.join(final, n))
-    stats = run(colmap, "model_analyzer", "--path", final)
+    stats = run(colmap, "model_analyzer", "--path", final, log=os.path.join(work, "sparse.log"))
     for line in stats.splitlines():
         if any(k in line for k in ("Registered images", "Points", "Mean reprojection", "Mean track")):
             print("  " + line.split("]")[-1].strip())
 
-    dense = os.path.join(work, "dense")
-    run(colmap, "image_undistorter", "--image_path", img_dir, "--input_path", final, "--output_path", dense,
-        "--max_image_size", size)
-    run(colmap, "patch_match_stereo", "--workspace_path", dense, "--PatchMatchStereo.geom_consistency", 1,
-        "--PatchMatchStereo.max_image_size", size, "--PatchMatchStereo.window_radius", 5)
-    fused = os.path.join(work, "fused.ply")
-    run(colmap, "stereo_fusion", "--workspace_path", dense, "--output_path", fused,
-        "--StereoFusion.min_num_pixels", 3)
-    run(colmap, "poisson_mesher", "--input_path", fused, "--output_path", os.path.join(work, "poisson.ply"),
-        "--PoissonMeshing.trim", 6)
-    # the photometric maps are only an intermediate step of the geometric ones
-    stereo = os.path.join(dense, "stereo")
-    for sub in ("depth_maps", "normal_maps"):
-        for n in os.listdir(os.path.join(stereo, sub)):
-            if ".photometric." in n:
-                os.remove(os.path.join(stereo, sub, n))
-    print(f"done: {fused} and poisson.ply in {work}")
+    run_dense(colmap, work, img_dir, final, args.size,
+              profile=args.stereo_profile, depth_range=args.depth_range)
+    print(f"done: fused.ply and poisson.ply in {work}")
 
 
 if __name__ == "__main__":

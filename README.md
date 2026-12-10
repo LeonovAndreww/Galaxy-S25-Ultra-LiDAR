@@ -99,3 +99,39 @@ $apk = (Get-ChildItem .\build\outputs\apk\debug\*.apk | Select-Object -First 1).
 ### Поверхностное сканирование (эксперимент)
 
 Отдельный режим `SurfaceAtlas` хранит конечные плоскости и разреженные UV-ячейки (шаг 10–25 мм в зависимости от расстояния), а не накопленное облако точек. Координаты центров 64 зон нужны только при обработке очередного кадра. Соседние зоны объединяются при согласованных нормалях и глубине; за пределами измеренного контура плоскость не продолжается. Повторные кадры уточняют коэффициенты плоскости и покрытие. Зелёный цвет требует пяти разнесённых наблюдений и прямого измерения ячейки. Заполняются одиночные внутренние UV-ячейки и небольшие разрывы границ; большие контуры не закрываются автоматически. Итоговые границы сшиваются, затем выполняется один ограниченный проход сглаживания (до 1,5 мм). Не применяется объёмное утолщение или удаление всех областей кроме крупнейшей. Просмотр, прогресс, наложение фотографий и экспорт сохранены. Нейросеть в этом режиме отключена независимо от галочки. Лимиты: 512 поверхностей, 45 000 ячеек; ARCore остаётся источником позы.
+
+### Diagnosing PC photogrammetry
+
+Use a **new, nonexistent output directory** for each reconstruction. COLMAP can skip
+existing depth maps, and numbered photo filenames are reused across scans.
+
+The dense stage keeps both sets of depth maps and writes `patch_match.log` and
+`fused.fusion.log` under the COLMAP work directory. For an existing run, inspect coverage
+and compare with a CPU-only refusion, without changing the original cloud:
+
+```text
+python tools/dense_stereo.py out/colmap/dense
+python tools/dense_stereo.py out/colmap/dense --colmap PATH_TO_COLMAP --output support2.ply --min-support 2
+```
+
+- Missing or nearly empty **photometric** maps: check the PatchMatch log and source
+  view overlap. Even full coverage here can include wrong depths; the initial estimates
+  are not geometrically verified.
+- Many photometric samples but few **geometric** samples: check consistency between views,
+  including calibration, motion blur and overlapping views of the object.
+- Good geometric coverage but few fused points: compare 3-view and 2-view support on the
+  same maps. Counts describe the whole scene, not the subject. Inspect the actual
+  object in the clouds; more points may be background or noise. For a second comparison, change one tolerance at a time, e.g.
+  `--max-depth-error 0.02` (COLMAP default: 0.01).
+
+If the object has weak texture, try a fresh run with `--stereo-profile weak-texture`.
+This uses a larger matching window without disabling geometric checks; it can blur thin
+detail. If the sparse tracks mostly lie on the background and you know the subject's
+distance, `--depth-range NEAR_M FAR_M` overrides COLMAP's inferred search range.
+Use camera-axis depths that cover the subject from **all** selected views. Both options
+work with `pipeline.py` and `photogrammetry.py`. Keep the original run for comparison.
+
+For a fresh capture, use diffuse light and stop at each viewpoint until a full-resolution
+photo is recorded. Keep the object large in frame and take overlapping views at two heights.
+A matte, textured support helps pose estimation but does not create detail on a smooth
+black object.

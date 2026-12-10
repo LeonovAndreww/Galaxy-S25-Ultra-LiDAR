@@ -8,13 +8,14 @@
 3. floor: levels the floor and drops reflections under it, if the
    scan shows one (the camera was well above the lowest surface)      -> room.ply
 4. photogrammetry (needs --colmap and full-resolution photos): COLMAP
-   dense stereo from the 12 MP photos, for small objects ARCore depth
+   dense stereo from the full-resolution photos, for small objects ARCore depth
    cannot resolve; the mesh is cut back to where stereo found points  -> object.ply
 5. texture: bakes the full-resolution photos onto both meshes,
    with the photo poses COLMAP refined when it ran                     -> room.obj, object.obj
 
 Photogrammetry costs about 35 s per photo on a 4 GB laptop GPU, so 150 photos take ~1.5 h.
 """
+import argparse
 import os
 import subprocess
 import sys
@@ -29,7 +30,7 @@ sys.path.insert(0, HERE)
 import s25raw  # noqa: E402
 import refine_poses  # noqa: E402
 from floor import floor_height  # noqa: E402
-from planarize import option  # noqa: E402
+from dense_stereo import add_dense_options, validate_dense_options  # noqa: E402
 from scan_workspace import create_output  # noqa: E402
 from reconstruct import volume, integrate, edges, clean, save  # noqa: E402
 
@@ -78,9 +79,20 @@ def cut_to_points(mesh_path, cloud_path, out, dist=0.01, faces=300000):
 
 
 def main():
-    src, out = sys.argv[1], sys.argv[2]
-    colmap = option("--colmap", "")
-    faces = option("--faces", 150000)
+    parser = argparse.ArgumentParser(description="Reconstruct an S25 scan on the PC")
+    parser.add_argument("scan")
+    parser.add_argument("output")
+    parser.add_argument("--colmap", default="")
+    parser.add_argument("--faces", type=int, default=150000)
+    parser.add_argument("--max-images", type=int, default=150)
+    parser.add_argument("--no-floor", action="store_true")
+    parser.add_argument("--no-photogrammetry", action="store_true")
+    add_dense_options(parser)
+    args = parser.parse_args()
+    validate_dense_options(parser, args)
+    if args.max_images < 3 or args.faces < 1:
+        parser.error("--max-images must be at least 3 and --faces must be positive")
+    src, out, colmap = args.scan, args.output, args.colmap
     t0 = time.time()
     scan = s25raw.load(src)
     create_output(out)
@@ -99,17 +111,18 @@ def main():
 
     mesh = os.path.join(out, "room.ply")
     floor, drop = has_floor(room, scan)
-    if floor and "--no-floor" not in sys.argv:
+    if floor and not args.no_floor:
         step("floor", raw, mesh)
     else:
         print(f"== floor skipped (lowest flat surface {drop:.2f} m below the camera)", flush=True)
         save(room, mesh)
 
     refined = None
-    if colmap and scan.full and "--no-photogrammetry" not in sys.argv:
+    if colmap and scan.full and not args.no_photogrammetry:
         work = os.path.join(out, "colmap")
         step("photogrammetry", src, work, "--colmap", colmap, "--poses", poses,
-             "--max-images", option("--max-images", 150))
+             "--max-images", args.max_images, "--stereo-profile", args.stereo_profile,
+             *(["--depth-range", *args.depth_range] if args.depth_range else []))
         refined = os.path.join(work, "sparse", "aligned")
         n = cut_to_points(os.path.join(work, "poisson.ply"), os.path.join(work, "fused.ply"),
                           os.path.join(out, "object.ply"))
@@ -118,7 +131,7 @@ def main():
         print("== photogrammetry skipped (no --colmap)", flush=True)
 
     extra = ["--poses", poses] + (["--colmap", refined] if refined else [])
-    step("texture", src, mesh, os.path.join(out, "room"), "--faces", faces, *extra,
+    step("texture", src, mesh, os.path.join(out, "room"), "--faces", args.faces, *extra,
          *(["--agree", 0.03] if refined else []))
     if refined:
         step("texture", src, os.path.join(out, "object.ply"), os.path.join(out, "object"),
