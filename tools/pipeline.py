@@ -82,6 +82,8 @@ def main():
     src, out, colmap = args.scan, args.output, args.colmap
     t0 = time.time()
     scan = s25raw.load(src)
+    if not scan.depth:
+        raise SystemExit("No ARCore depth frames; use photogrammetry.py directly for photo-only scans")
     create_output(out)
     print(f"{os.path.basename(src)}: {len(scan.depth)} depth frames, {len(scan.photos)} photos, "
           f"{len(scan.full)} full-resolution photos", flush=True)

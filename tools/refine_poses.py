@@ -128,6 +128,10 @@ def main():
     src, out = sys.argv[1], sys.argv[2]
     n = int(sys.argv[sys.argv.index("--frames") + 1]) if "--frames" in sys.argv else 20
     scan = s25raw.load(src)
+    if n < 1:
+        raise SystemExit("--frames must be positive")
+    if not scan.depth:
+        raise SystemExit("No ARCore depth frames in this scan")
     scale = depth_scale(scan.calib)
 
     # cut fragments every n frames, and also wherever the pose jumps
@@ -146,6 +150,13 @@ def main():
     clouds = [fragment_cloud(g, scale) for g in groups]
     keep = [i for i, c in enumerate(clouds) if len(c.points) > 800]
     print(f"{len(groups)} fragments, {len(keep)} usable, built in {time.time() - t0:.0f}s", flush=True)
+
+    if len(keep) < 2:
+        # One fragment has no relative transform to estimate. Preserve ARCore's poses.
+        ts = np.array([d.ts for d in scan.depth], dtype=np.int64)
+        np.savez(out, ts=ts, T=np.repeat(np.eye(4)[None], len(ts), axis=0))
+        print("  Not enough usable fragments to refine poses; keeping ARCore poses.")
+        return
 
     graph = reg.PoseGraph()
     for _ in keep:
