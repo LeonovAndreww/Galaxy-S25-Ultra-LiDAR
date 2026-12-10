@@ -30,6 +30,7 @@ import s25raw  # noqa: E402
 import refine_poses  # noqa: E402
 from floor import floor_height  # noqa: E402
 from planarize import option  # noqa: E402
+from scan_workspace import create_output  # noqa: E402
 from reconstruct import volume, integrate, edges, clean, save  # noqa: E402
 
 
@@ -80,15 +81,14 @@ def main():
     src, out = sys.argv[1], sys.argv[2]
     colmap = option("--colmap", "")
     faces = option("--faces", 150000)
-    os.makedirs(out, exist_ok=True)
     t0 = time.time()
     scan = s25raw.load(src)
+    create_output(out)
     print(f"{os.path.basename(src)}: {len(scan.depth)} depth frames, {len(scan.photos)} photos, "
           f"{len(scan.full)} full-resolution photos", flush=True)
 
     poses = os.path.join(out, "poses.npz")
-    if not os.path.exists(poses):
-        step("refine_poses", src, poses, "--frames", 10)
+    step("refine_poses", src, poses, "--frames", 10)
     refine_poses.apply(scan, poses)
 
     print("== fuse", flush=True)

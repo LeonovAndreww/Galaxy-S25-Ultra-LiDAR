@@ -23,6 +23,7 @@ from PIL import Image
 import s25raw
 from compare_depth import rotation
 from reconstruct import CROP, extrinsic
+from scan_workspace import create_output
 
 
 def option(name, default):
@@ -249,18 +250,18 @@ def main():
     if len(items) < 3:
         raise SystemExit("not enough photos")
 
+    create_output(work)
     img_dir = os.path.join(work, "images")
     os.makedirs(img_dir, exist_ok=True)
     for name, p, *_rest, load in items:
         path = os.path.join(img_dir, name)
-        if not os.path.exists(path):
-            load().convert("RGB").save(path, quality=95)
-    w, h = Image.open(os.path.join(img_dir, items[0][0])).size
+        with load() as image:
+            image.convert("RGB").save(path, quality=95)
+    with Image.open(os.path.join(img_dir, items[0][0])) as image:
+        w, h = image.size
     fx, fy, cx, cy = (float(np.median([it[k] for it in items])) for k in (2, 3, 4, 5))
 
     db = os.path.join(work, "database.db")
-    if os.path.exists(db):
-        os.remove(db)
     run(colmap, "feature_extractor", "--database_path", db, "--image_path", img_dir,
         "--ImageReader.camera_model", "PINHOLE", "--ImageReader.single_camera", 1,
         "--ImageReader.camera_params", f"{fx},{fy},{cx},{cy}",
