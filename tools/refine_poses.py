@@ -16,23 +16,10 @@ import open3d as o3d
 
 from calibration import depth_scale
 import s25raw
-from compare_depth import rotation
+from camera_rotation import quaternion, rotation
 from reconstruct import volume, integrate, edges
 
 reg = o3d.pipelines.registration
-
-
-def quaternion(r):
-    """rotation matrix -> x, y, z, w"""
-    w = np.sqrt(max(0.0, 1 + r[0, 0] + r[1, 1] + r[2, 2])) / 2
-    x = np.sqrt(max(0.0, 1 + r[0, 0] - r[1, 1] - r[2, 2])) / 2
-    y = np.sqrt(max(0.0, 1 - r[0, 0] + r[1, 1] - r[2, 2])) / 2
-    z = np.sqrt(max(0.0, 1 - r[0, 0] - r[1, 1] + r[2, 2])) / 2
-    x = np.copysign(x, r[2, 1] - r[1, 2])
-    y = np.copysign(y, r[0, 2] - r[2, 0])
-    z = np.copysign(z, r[1, 0] - r[0, 1])
-    q = np.array([x, y, z, w])
-    return q / np.linalg.norm(q)
 
 
 def load_poses(path):

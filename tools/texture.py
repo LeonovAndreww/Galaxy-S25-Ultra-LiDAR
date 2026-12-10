@@ -209,7 +209,7 @@ def colmap_poses(model_dir):
     """refined photo poses from a photogrammetry.py model, in this tool's convention:
     name -> (t, q) with the ARCore camera (y up, looking along -z)"""
     import os
-    from refine_poses import quaternion
+    from camera_rotation import quaternion
     flip = np.diag([1.0, -1.0, -1.0])
     out = {}
     lines = [l for l in open(os.path.join(model_dir, "images.txt")) if not l.startswith("#")]

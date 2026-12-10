@@ -18,19 +18,14 @@ import numpy as np
 from PIL import Image
 
 import s25raw
-from compare_depth import rotation
+from camera_rotation import quaternion, rotation
 from dense_stereo import add_dense_options, run_colmap as run, run_dense, validate_dense_options
 from reconstruct import CROP, extrinsic
 from scan_workspace import create_output
 
 
 def quat_wxyz(r):
-    w = np.sqrt(max(0.0, 1 + np.trace(r))) / 2
-    x = np.copysign(np.sqrt(max(0.0, 1 + r[0, 0] - r[1, 1] - r[2, 2])) / 2, r[2, 1] - r[1, 2])
-    y = np.copysign(np.sqrt(max(0.0, 1 - r[0, 0] + r[1, 1] - r[2, 2])) / 2, r[0, 2] - r[2, 0])
-    z = np.copysign(np.sqrt(max(0.0, 1 - r[0, 0] - r[1, 1] + r[2, 2])) / 2, r[1, 0] - r[0, 1])
-    q = np.array([w, x, y, z])
-    return q / np.linalg.norm(q)
+    return quaternion(r)[[3, 0, 1, 2]]
 
 
 def frames(scan, small):
