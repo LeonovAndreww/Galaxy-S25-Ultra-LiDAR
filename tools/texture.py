@@ -34,6 +34,16 @@ def sharpness(rgb):
     return float(np.var(g[1:-1, 2:] + g[1:-1, :-2] + g[2:, 1:-1] + g[:-2, 1:-1] - 4 * g[1:-1, 1:-1]))
 
 
+def photo_sharpness_weights(images):
+    """Prefer detail without disqualifying flat photos that can still supply colour."""
+    scores = np.array([sharpness(image) for image in images])
+    positive = scores[scores > 0]
+    if not len(positive):
+        return np.ones_like(scores)
+    reference = np.median(positive)
+    return np.sqrt(np.clip(scores / reference, 0.25 ** 2, 4.0 ** 2))
+
+
 def pick(photos, images, count):
     """sharp photos spread over the camera path"""
     score = np.array([sharpness(i) for i in images])
@@ -111,8 +121,7 @@ def bake(v, tri, uv, photos, images, size):
     nrm /= np.linalg.norm(nrm, axis=1, keepdims=True) + 1e-12
     scene = o3d.t.geometry.RaycastingScene()
     scene.add_triangles(o3d.core.Tensor(v.astype(np.float32)), o3d.core.Tensor(tri.astype(np.uint32)))
-    sharp = np.array([sharpness(i) for i in images])
-    sharp = np.sqrt(sharp / np.median(sharp))
+    sharp = photo_sharpness_weights(images)
     n = len(photos)
     S = np.zeros((len(tri), n), np.float32)  # how well photo k shows face f
     C = np.zeros((len(tri), n, 3), np.float32)  # colour of the face centre in photo k
