@@ -1,16 +1,21 @@
 """Inspect COLMAP maps and compare fusion settings without rerunning PatchMatch."""
 
 import argparse
+from contextlib import nullcontext
 import json
 import math
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import shutil
 import subprocess
+from tempfile import TemporaryDirectory
 import time
 
 import numpy as np
 
 INPUT_TYPES = ("photometric", "geometric")
 DEFAULT_SUPPORT = 3
+OBJECT_VALID_RGB = (30, 219, 224)
+OBJECT_MISSING_RGB = (255, 130, 35)
 
 
 def run_colmap(colmap, *args, log=None):
@@ -52,7 +57,15 @@ def read_coverage(path):
     return int(np.count_nonzero(np.isfinite(depth) & (depth > 0))), depth.size
 
 
-def object_report(workspace, masks):
+def coverage_overlay(rgb, mask, valid):
+    """Tint only subject pixels; leave the source photograph visible beneath."""
+    colors = np.where(valid[mask, None], OBJECT_VALID_RGB, OBJECT_MISSING_RGB)
+    preview = rgb.copy()
+    preview[mask] = (rgb[mask].astype(np.uint16) + 2 * colors) // 3
+    return preview
+
+
+def object_report(workspace, masks, overlay_root=None):
     """Compare the subject and background on the exact undistorted pixel grid."""
     from PIL import Image
 
@@ -68,6 +81,7 @@ def object_report(workspace, masks):
             mask = np.asarray(image.convert("L")) >= 128
         with Image.open(images / name) as image:
             shape = image.height, image.width
+            rgb = np.asarray(image.convert("RGB")) if overlay_root is not None else None
         if mask.shape != shape:
             raise ValueError(f"{mask_path}: mask must match the undistorted image grid {shape[1]}x{shape[0]}")
         if not mask.any():
@@ -84,16 +98,51 @@ def object_report(workspace, masks):
             valid = np.isfinite(depth) & (depth > 0)
             row["maps"][kind] = {"object_valid": int((valid & mask).sum()),
                                  "background_valid": int((valid & ~mask).sum())}
+            if overlay_root is not None:
+                overlay_name = name + f".{kind}.coverage.png"
+                destination = overlay_root / overlay_name
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                with destination.open("xb") as stream:
+                    Image.fromarray(coverage_overlay(rgb, mask, valid)).save(stream, format="PNG")
+                row["maps"][kind]["overlay"] = overlay_name
         result["views"][name] = row
     if not result["views"]:
         raise ValueError("No masks for selected views; expected names such as f0000.jpg.png")
     return result
 
 
-def fusion_names(workspace):
-    return [line.strip() for line in (workspace / "stereo" / "fusion.cfg").read_text(encoding="utf-8").splitlines()
-            if line.strip() and not line.lstrip().startswith("#")]
+def write_object_report(workspace, masks, output, overlays):
+    if output.exists():
+        raise FileExistsError(f"Object report already exists: {output}")
+    if overlays:
+        if overlays.resolve() == output.resolve():
+            raise ValueError("Overlay directory and JSON report must have different paths")
+        if overlays.exists():
+            raise FileExistsError(f"Overlay directory already exists: {overlays}")
+    context = TemporaryDirectory(dir=overlays.parent) if overlays else nullcontext()
+    with context as staged:
+        report = object_report(workspace, masks, Path(staged) if staged else None)
+        if staged:
+            shutil.copytree(staged, overlays)
+        with output.open("x", encoding="utf-8") as stream:
+            json.dump(report, stream, indent=2)
+            stream.write("\n")
+    return report
 
+
+def fusion_names(workspace):
+    names = []
+    config = workspace / "stereo" / "fusion.cfg"
+    for line in config.read_text(encoding="utf-8").splitlines():
+        name = line.strip()
+        if not name or name.startswith("#"):
+            continue
+        relative = PurePosixPath(name)
+        if (relative.is_absolute() or ".." in relative.parts or
+                not relative.name or any(c in name for c in "\\:")):
+            raise ValueError(f"Invalid relative COLMAP image name: {name!r}")
+        names.append(name)
+    return names
 
 def coverage(workspace, input_type):
     stereo = Path(workspace) / "stereo"
@@ -194,6 +243,8 @@ def main():
     parser.add_argument("--colmap", default="colmap")
     parser.add_argument("--object-masks", type=Path, help="Undistorted black/white PNG masks named IMAGE_NAME.png")
     parser.add_argument("--object-report", type=Path, help="Write per-image object/background depth counts as JSON")
+    parser.add_argument("--object-overlays", type=Path,
+                        help="New directory for per-map subject coverage PNGs (requires an object report)")
     parser.add_argument("--output", type=Path, help="New .ply to create; omit to only inspect depth maps")
     parser.add_argument("--input-type", choices=INPUT_TYPES, default="geometric")
     parser.add_argument("--min-support", type=int, default=DEFAULT_SUPPORT)
@@ -210,20 +261,22 @@ def main():
         parser.error("workspace must be the COLMAP dense directory (with stereo/fusion.cfg)")
     if bool(args.object_masks) != bool(args.object_report):
         parser.error("--object-masks and --object-report must be used together")
+    if args.object_overlays and not args.object_report:
+        parser.error("--object-overlays requires --object-masks and --object-report")
     if args.object_report:
         try:
-            report = object_report(args.workspace, args.object_masks)
-            with args.object_report.open("x", encoding="utf-8") as output:
-                json.dump(report, output, indent=2)
-                output.write(chr(10))
+            report = write_object_report(args.workspace, args.object_masks, args.object_report, args.object_overlays)
         except (OSError, ValueError) as error:
             parser.error(str(error))
         print(f"  Object coverage: {len(report['views'])} masked views, "
               f"{len(report['missing_masks'])} views without masks: {args.object_report}")
-    for input_type in INPUT_TYPES:
-        rows = report_coverage(args.workspace, input_type)
-        if args.output and input_type == args.input_type and not any(valid for _, valid, _ in rows):
-            parser.error(f"no usable {input_type} maps to fuse")
+    try:
+        for input_type in INPUT_TYPES:
+            rows = report_coverage(args.workspace, input_type)
+            if args.output and input_type == args.input_type and not any(valid for _, valid, _ in rows):
+                parser.error(f"no usable {input_type} maps to fuse")
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
     if args.output:
         if args.output.suffix.lower() != ".ply" or not args.output.parent.is_dir():
             parser.error("--output must be a .ply file in an existing directory")

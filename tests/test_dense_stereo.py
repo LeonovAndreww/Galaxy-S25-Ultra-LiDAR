@@ -62,6 +62,58 @@ class DenseStereoTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "undistorted image grid"):
                 dense_stereo.object_report(dense, paths[2])
 
+    def test_overlays_match_object_mask_and_depth_pixels(self):
+        with TemporaryDirectory() as tmp:
+            dense = Path(tmp)
+            for path in ("stereo/depth_maps/sub", "images/sub", "masks/sub"):
+                (dense / path).mkdir(parents=True)
+            (dense / "stereo/fusion.cfg").write_text("sub/a.jpg\n", encoding="utf-8")
+            Image.new("RGB", (2, 2), (36, 54, 72)).save(dense / "images/sub/a.jpg")
+            Image.fromarray(np.array([[255, 255], [0, 255]], np.uint8)).save(dense / "masks/sub/a.jpg.png")
+            write_map(dense / "stereo/depth_maps/sub/a.jpg.geometric.bin", [1, np.nan, 1, 0])
+            output = dense / "report.json"
+            overlays = dense / "overlays"
+            command = [sys.executable, str(TOOLS / "dense_stereo.py"), str(dense),
+                       "--object-masks", str(dense / "masks"), "--object-report", str(output),
+                       "--object-overlays", str(overlays)]
+            subprocess.run(command, check=True, capture_output=True)
+            maps = json.loads(output.read_text())["views"]["sub/a.jpg"]["maps"]
+            self.assertIsNone(maps["photometric"])
+            path = overlays / maps["geometric"]["overlay"]
+            with Image.open(dense / "images/sub/a.jpg") as photo, Image.open(path) as preview:
+                rgb, pixels = np.array(photo), np.array(preview)
+            np.testing.assert_array_equal(pixels[0, 0], (rgb[0, 0] + 2 * np.array(
+                dense_stereo.OBJECT_VALID_RGB)) // 3)
+            np.testing.assert_array_equal(pixels[0, 1], (rgb[0, 1] + 2 * np.array(
+                dense_stereo.OBJECT_MISSING_RGB)) // 3)
+            np.testing.assert_array_equal(pixels[1, 0], rgb[1, 0])
+            np.testing.assert_array_equal(pixels[1, 1], pixels[0, 1])
+            self.assertEqual(list(overlays.rglob("*.png")), [path])
+            before = path.read_bytes()
+            output.unlink()
+            rerun = subprocess.run(command, check=False, capture_output=True)
+            self.assertNotEqual(rerun.returncode, 0)
+            self.assertIn(b"Overlay directory already exists", rerun.stderr)
+            self.assertEqual(path.read_bytes(), before)
+            self.assertFalse(output.exists())
+
+    def test_bad_map_does_not_publish_partial_overlays(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for directory in ("images", "masks", "stereo/depth_maps"):
+                (root / directory).mkdir(parents=True)
+            (root / "stereo/fusion.cfg").write_text("a.jpg\n", encoding="utf-8")
+            Image.new("RGB", (2, 2)).save(root / "images/a.jpg")
+            Image.new("L", (2, 2), 255).save(root / "masks/a.jpg.png")
+            write_map(root / "stereo/depth_maps/a.jpg.photometric.bin", [1, 1, 1, 1])
+            write_map(root / "stereo/depth_maps/a.jpg.geometric.bin", [1], width=1, height=1)
+            output, overlays = root / "output.json", root / "preview"
+            with self.assertRaisesRegex(ValueError, "same pixel grid"):
+                dense_stereo.write_object_report(root, root / "masks", output, overlays)
+            self.assertFalse(output.exists())
+            self.assertFalse(overlays.exists())
+            self.assertEqual(sorted(p.name for p in root.iterdir()), ["images", "masks", "stereo"])
+
     def test_rejects_truncated_depth_map(self):
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "truncated.bin"
