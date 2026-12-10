@@ -39,7 +39,7 @@ public final class MainActivity extends Activity {
     static final int RAW_KEEP=5;
     // raw recording of the current scan and replay of a stored one
     private volatile RawScan.Writer raw;
-    private final FullPhotos fullPhotos = new FullPhotos(() -> raw);
+    private final FullPhotos fullPhotos = new FullPhotos();
     private volatile int captureToken;
     private java.io.File replayFile;
     private volatile boolean replaying;
@@ -708,6 +708,7 @@ public final class MainActivity extends Activity {
             Toast.makeText(this, "Дождись TRACKING и свежих DOF", Toast.LENGTH_SHORT).show();
             return;
         }
+        closeRaw();
         resetScan();
         setReview(false);
         openRaw();
@@ -725,7 +726,7 @@ public final class MainActivity extends Activity {
             lastMeshBuild = 0;
             lastPhotoTry = 0;
             photoCpu = photoGpu = photoMiss = 0;
-            fullPhotos.reset();
+            fullPhotos.stop();
             photoState = "Нет кадров";
             neuralState = "Нейросеть: после завершения скана";
             showPhotos = true;
@@ -754,13 +755,13 @@ public final class MainActivity extends Activity {
         }
     }
     private void openRaw() {
-        closeRaw();
         java.io.File dir = getExternalFilesDir("raw");
         if (dir == null || !(dir.isDirectory() || dir.mkdirs())) return;
         RawScan.prune(dir, RAW_KEEP - 1);
-        String name = "S25_LiDAR_" + new java.text.SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date()) + RawScan.EXT;
+        String name = "S25_LiDAR_" + new java.text.SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
         try {
-            raw = new RawScan.Writer(new java.io.File(dir, name), (depthMode ? RawScan.FLAG_DEPTH: 0) | (surfaceAtlasMode ? RawScan.FLAG_ATLAS: 0), fov, JPEG);
+            raw = RawScan.Writer.create(dir, name, (depthMode ? RawScan.FLAG_DEPTH: 0) | (surfaceAtlasMode ? RawScan.FLAG_ATLAS: 0), fov, JPEG);
+            fullPhotos.begin(raw);
         }
         catch (IOException e) {
             Log.w(TAG, "Raw scan recording unavailable", e);
@@ -768,6 +769,7 @@ public final class MainActivity extends Activity {
         }
     }
     private void closeRaw() {
+        fullPhotos.stop();
         RawScan.Writer w = raw;
         raw = null;
         if (w == null) return;
@@ -1757,7 +1759,8 @@ public final class MainActivity extends Activity {
                 if (w != null) w.photo(shot);
                 if (cpu) photoCpu++;
                 else photoGpu++;
-                photoState = "RGB: " + photos.size() + (fullPhotos.count > 0 ? " • полные: " + fullPhotos.count: "");
+                int full = fullPhotos.count();
+                photoState = "RGB: " + photos.size() + (full > 0 ? " • полные: " + full: "");
             }
         }
     }

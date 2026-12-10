@@ -52,6 +52,16 @@ final class RawScan {
         private volatile boolean failed, closed;
         volatile int tof, depth, photos, full, skipped;
 
+        static Writer create(File directory, String prefix, int flags, float fov, PhotoCodec codec) throws IOException {
+            File file = File.createTempFile(prefix + "_", EXT, directory);
+            try {
+                return new Writer(file, flags, fov, codec);
+            } catch (IOException | RuntimeException e) {
+                file.delete();
+                throw e;
+            }
+        }
+
         Writer(File file, int flags, float fov, PhotoCodec codec) throws IOException {
             this.file = file;
             this.codec = codec;
@@ -134,9 +144,9 @@ final class RawScan {
             }, false)) photos++;
         }
         /** A full-resolution camera frame, already JPEG: for photogrammetry on a PC. */
-        void fullPhoto(long ts, float[] t, float[] q, float fx, float fy, float cx, float cy, int w, int h, byte[] jpeg) {
+        synchronized boolean fullPhoto(long ts, float[] t, float[] q, float fx, float fy, float cx, float cy, int w, int h, byte[] jpeg) {
             float[] tt = t.clone(), qq = q.clone();
-            if (pendingFull.get() + jpeg.length > MAX_PENDING_FULL) { skipped++; return; }
+            if (pendingFull.get() + jpeg.length > MAX_PENDING_FULL) { skipped++; return false; }
             pendingFull.addAndGet(jpeg.length);
             if (submit(o -> {
                 o.writeByte(FULL);
@@ -147,8 +157,9 @@ final class RawScan {
                 o.writeInt(jpeg.length);
                 try { o.write(jpeg); }
                 finally { pendingFull.addAndGet(-jpeg.length); }
-            }, true)) full++;
-            else pendingFull.addAndGet(-jpeg.length);
+            }, true)) { full++; return true; }
+            pendingFull.addAndGet(-jpeg.length);
+            return false;
         }
         /** Finishes the file. Returns false if anything failed (the partial file is deleted). */
         boolean finish() {
