@@ -30,6 +30,7 @@ sys.path.insert(0, HERE)
 import s25raw  # noqa: E402
 import refine_poses  # noqa: E402
 from floor import floor_height  # noqa: E402
+from object_mesh import write_supported_mesh  # noqa: E402
 from dense_stereo import add_dense_options, validate_dense_options  # noqa: E402
 from scan_workspace import create_output  # noqa: E402
 from reconstruct import volume, integrate, edges, clean, save  # noqa: E402
@@ -62,20 +63,6 @@ def has_floor(mesh, scan, min_drop=0.8):
     y0 = floor_height(np.asarray(mesh.vertices), np.asarray(mesh.vertex_normals))
     cam = np.median([d.t[1] for d in scan.depth])
     return cam - y0 > min_drop, cam - y0
-
-
-def cut_to_points(mesh_path, cloud_path, out, dist=0.01, faces=300000):
-    """Poisson closes the surface everywhere; keep only the part stereo actually saw"""
-    mesh = o3d.io.read_triangle_mesh(mesh_path)
-    cloud = o3d.io.read_point_cloud(cloud_path)
-    pts = o3d.geometry.PointCloud(mesh.vertices)
-    d = np.asarray(pts.compute_point_cloud_distance(cloud))
-    mesh.remove_vertices_by_mask(d > dist)
-    mesh = clean(mesh, min_triangles=2000)
-    if len(mesh.triangles) > faces:
-        mesh = mesh.simplify_quadric_decimation(faces)
-    save(mesh, out)
-    return len(mesh.triangles)
 
 
 def main():
@@ -118,21 +105,29 @@ def main():
         save(room, mesh)
 
     refined = None
+    object_error = None
     if colmap and scan.full and not args.no_photogrammetry:
         work = os.path.join(out, "colmap")
         step("photogrammetry", src, work, "--colmap", colmap, "--poses", poses,
              "--max-images", args.max_images, "--stereo-profile", args.stereo_profile,
              *(["--depth-range", *args.depth_range] if args.depth_range else []))
         refined = os.path.join(work, "sparse", "aligned")
-        n = cut_to_points(os.path.join(work, "poisson.ply"), os.path.join(work, "fused.ply"),
-                          os.path.join(out, "object.ply"))
-        print(f"   object mesh {n} triangles", flush=True)
+        try:
+            count = write_supported_mesh(os.path.join(work, "poisson.ply"), os.path.join(work, "fused.ply"),
+                                         os.path.join(out, "object.ply"))
+        except ValueError as error:
+            print(f"   object mesh skipped: {error}", flush=True)
+            object_error = error
+        else:
+            print(f"   object mesh {count:,} triangles", flush=True)
     elif scan.full and not colmap:
         print("== photogrammetry skipped (no --colmap)", flush=True)
 
     extra = ["--poses", poses] + (["--colmap", refined] if refined else [])
     step("texture", src, mesh, os.path.join(out, "room"), "--faces", args.faces, *extra,
          *(["--agree", 0.03] if refined else []))
+    if object_error is not None:
+        raise SystemExit(f"Room outputs saved; object mesh not exported: {object_error}")
     if refined:
         step("texture", src, os.path.join(out, "object.ply"), os.path.join(out, "object"),
              "--faces", 150000, "--size", 8192, *extra)

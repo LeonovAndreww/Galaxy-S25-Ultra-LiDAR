@@ -135,3 +135,19 @@ For a fresh capture, use diffuse light and stop at each viewpoint until a full-r
 photo is recorded. Keep the object large in frame and take overlapping views at two heights.
 A matte, textured support helps pose estimation but does not create detail on a smooth
 black object.
+
+### Trimming a photogrammetry mesh without reconstructing it
+
+The PC pipeline keeps Poisson mesh components with at least three distinct fused
+points within 1 cm. This is based on stereo observations, not triangle count:
+a coarse detail can survive while a dense Poisson island supported by only one
+sample is discarded. The trim cannot recover a surface missing from the cloud.
+
+Run just this step on existing outputs (no CUDA required):
+
+```text
+python tools/object_mesh.py out/colmap/poisson.ply out/colmap/fused.ply object-retrimmed.ply
+```
+
+Use `--distance` (metres) and `--min-samples` to compare different thresholds
+into separate files. The original Poisson mesh and fused cloud are not changed.
