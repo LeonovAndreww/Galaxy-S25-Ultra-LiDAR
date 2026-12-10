@@ -19,6 +19,9 @@ final class RawScan {
     static final int FLAG_DEPTH = 1, FLAG_ATLAS = 2;
     private static final byte TOF = 'T', CALIB = 'C', DEPTH = 'D', PHOTO = 'P', FULL = 'H', END = 'E';
 
+    private static final int MAX_CALIBRATION_ZONES = 64, MAX_DEPTH_PIXELS = 4_000_000,
+        MAX_PHOTO_BYTES = 8_000_000, MAX_FULL_PIXELS = 64_000_000, MAX_FULL_BYTES = 40_000_000;
+
     interface PhotoCodec {
         byte[] encode(int[] rgb, int w, int h);
         int[] decode(byte[] data, int w, int h);
@@ -217,18 +220,19 @@ final class RawScan {
                     }
                     else if (tag == CALIB) {
                         int n = in.readInt();
+                        checkSize(n, MAX_CALIBRATION_ZONES, "calibration");
                         sink.calibration(readFloats(in, n), readFloats(in, n), n);
                     }
                     else if (tag == DEPTH) {
                         in.readLong();
                         int w = in.readInt(), hh = in.readInt();
-                        if (w <= 0 || hh <= 0 || w * hh > 4_000_000) throw new IOException("bad depth size");
+                        int pixels = checkDimensions(w, hh, MAX_DEPTH_PIXELS, "depth");
                         float fx = in.readFloat(), fy = in.readFloat(), cx = in.readFloat(), cy = in.readFloat();
                         float[] t = readFloats(in, 3), q = readFloats(in, 4);
-                        short[] d = readShorts(in, w * hh);
-                        byte[] c = new byte[w * hh];
+                        short[] d = readShorts(in, pixels);
+                        byte[] c = new byte[pixels];
                         in.readFully(c);
-                        short[] dense = in.readBoolean() ? readShorts(in, w * hh) : null;
+                        short[] dense = in.readBoolean() ? readShorts(in, pixels) : null;
                         sink.depth(d, c, dense, w, hh, fx, fy, cx, cy, t, q);
                     }
                     else if (tag == PHOTO) {
@@ -236,7 +240,7 @@ final class RawScan {
                         float[] t = readFloats(in, 3), q = readFloats(in, 4);
                         float fx = in.readFloat(), fy = in.readFloat(), cx = in.readFloat(), cy = in.readFloat();
                         int n = in.readInt();
-                        if (n <= 0 || n > 8_000_000) throw new IOException("bad photo size");
+                        checkSize(n, MAX_PHOTO_BYTES, "photo");
                         byte[] jpeg = new byte[n];
                         in.readFully(jpeg);
                         int[] rgb = codec.decode(jpeg, PhotoMesh.W, PhotoMesh.H);
@@ -247,7 +251,8 @@ final class RawScan {
                         float[] t = readFloats(in, 3), q = readFloats(in, 4);
                         float fx = in.readFloat(), fy = in.readFloat(), cx = in.readFloat(), cy = in.readFloat();
                         int w = in.readInt(), hh = in.readInt(), n = in.readInt();
-                        if (n <= 0 || n > 40_000_000) throw new IOException("bad full photo size");
+                        checkDimensions(w, hh, MAX_FULL_PIXELS, "full photo dimensions");
+                        checkSize(n, MAX_FULL_BYTES, "full photo");
                         byte[] jpeg = new byte[n];
                         in.readFully(jpeg);
                         sink.fullPhoto(ts, t, q, fx, fy, cx, cy, w, hh, jpeg);
@@ -259,6 +264,16 @@ final class RawScan {
             }
             return h;
         }
+    }
+
+    private static int checkDimensions(int w, int h, int max, String kind) throws IOException {
+        long pixels = w > 0 && h > 0 ? (long) w * h : 0;
+        checkSize(pixels, max, kind);
+        return (int) pixels;
+    }
+
+    private static void checkSize(long n, int max, String kind) throws IOException {
+        if (n <= 0 || n > max) throw new IOException("bad " + kind + " size");
     }
 
     /** Raw scans live in the app's own folder; only the newest few are kept. */

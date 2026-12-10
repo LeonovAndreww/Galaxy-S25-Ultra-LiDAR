@@ -77,6 +77,18 @@ class Scan:
         return bool(self.flags & 1)
 
 
+MAX_CALIBRATION_ZONES = 64
+MAX_DEPTH_PIXELS = 4_000_000
+MAX_FULL_PIXELS = 64_000_000
+MAX_PHOTO_BYTES = 8_000_000
+MAX_FULL_BYTES = 40_000_000
+
+
+def check_size(value, limit, kind):
+    if not 0 < value <= limit:
+        raise ValueError(f"bad {kind} size")
+
+
 class _Reader:
     def __init__(self, f):
         self.f = f
@@ -115,10 +127,12 @@ def load(path):
                                         z["mm"].astype(np.int32), z["fl"].astype(np.int32)))
                 elif tag == b"C":
                     n, = r.unpack("i")
+                    check_size(n, MAX_CALIBRATION_ZONES, "calibration")
                     a = np.array(r.unpack(f"{n}f")); b = np.array(r.unpack(f"{n}f"))
                     scan.calib.append((a, b))
                 elif tag == b"D":
                     ts, w, h, fx, fy, cx, cy = r.unpack("qii4f")
+                    check_size(w * h if w > 0 and h > 0 else 0, MAX_DEPTH_PIXELS, "depth")
                     v = r.unpack("7f")
                     d = np.frombuffer(r.take(w * h * 2), ">u2").reshape(h, w).astype(np.uint16)
                     c = np.frombuffer(r.take(w * h), np.uint8).reshape(h, w)
@@ -130,11 +144,14 @@ def load(path):
                     ts, = r.unpack("q")
                     v = r.unpack("7f")
                     fx, fy, cx, cy, n = r.unpack("4fi")
+                    check_size(n, MAX_PHOTO_BYTES, "photo")
                     scan.photos.append(Photo(ts, np.array(v[:3]), np.array(v[3:]), fx, fy, cx, cy, r.take(n)))
                 elif tag == b"H":
                     ts, = r.unpack("q")
                     v = r.unpack("7f")
                     fx, fy, cx, cy, w, h, n = r.unpack("4f3i")
+                    check_size(w * h if w > 0 and h > 0 else 0, MAX_FULL_PIXELS, "full photo dimensions")
+                    check_size(n, MAX_FULL_BYTES, "full photo")
                     scan.full.append(FullPhoto(ts, np.array(v[:3]), np.array(v[3:]), fx, fy, cx, cy, w, h, r.take(n)))
                 else:
                     raise ValueError(f"bad record {tag!r}")

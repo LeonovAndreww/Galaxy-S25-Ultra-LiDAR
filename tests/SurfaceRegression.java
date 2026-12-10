@@ -648,6 +648,32 @@ public final class SurfaceRegression {
             public boolean progress(long read,long total){return true;}
         },codec);
         require(partial[0]==4,"truncated file keeps complete records: "+partial[0]);
+        for (int tag : new int[]{'C','D'}) {
+            try (java.io.DataOutputStream invalid = new java.io.DataOutputStream(
+                    new java.util.zip.GZIPOutputStream(new java.io.FileOutputStream(cut)))) {
+                invalid.write(body, 0, 28);
+                invalid.writeByte(tag);
+                if (tag == 'C') invalid.writeInt(65);
+                else {
+                    invalid.writeLong(0);
+                    invalid.writeInt(65536);
+                    invalid.writeInt(65536);
+                }
+            }
+            try {
+                RawScan.read(cut,new RawScan.Sink(){
+                    public void tof(DepthFrame f,float[] t,float[] q,int near,int limit,float angle,boolean fast){}
+                    public void calibration(float[] tof,float[] ar,int n){}
+                    public void depth(short[] d,byte[] c,short[] dense,int ww,int hh,float fx,float fy,float cx,float cy,float[] t,float[] q){}
+                    public void photo(PhotoMesh.Frame photo){}
+                    public boolean progress(long read,long total){return true;}
+                },codec);
+                throw new AssertionError("invalid record accepted: " + tag);
+            } catch (java.io.IOException expected) {
+                require(expected.getMessage().equals(tag == 'C' ? "bad calibration size" : "bad depth size"),
+                        "invalid record diagnosed before payload read: " + expected);
+            }
+        }
     }
     private static void photoBands(){
         int W=PhotoMesh.W,H=PhotoMesh.H;int[] rgb=new int[W*H];java.util.Random r=new java.util.Random(3);
