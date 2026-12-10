@@ -19,7 +19,9 @@ from planarize import option
 
 def floor_height(V, N, min_share=0.08):
     """lowest height bin holding a large share of the upward-facing surface"""
-    up = V[N[:, 1] > 0.9, 1]
+    up = V[(N[:, 1] > 0.9) & np.isfinite(V[:, 1]), 1]
+    if not len(up):
+        return None
     lo, hi = np.percentile(up, 0.5), np.percentile(up, 99.5)
     hist, edges = np.histogram(up, bins=max(10, int((hi - lo) / 0.02)), range=(lo, hi))
     smooth = np.convolve(hist, np.ones(5), "same")
@@ -39,6 +41,8 @@ def main():
     V = np.asarray(mesh.vertices)
     N = np.asarray(mesh.vertex_normals)
     y0 = floor_height(V, N)
+    if y0 is None:
+        raise SystemExit("No upward-facing surface supports a floor estimate")
     print(f"floor at y={y0:+.3f}")
 
     tri = np.asarray(mesh.triangles)

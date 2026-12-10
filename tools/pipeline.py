@@ -61,6 +61,8 @@ def has_floor(mesh, scan, min_drop=0.8):
     height; on a desk-only scan the lowest flat surface is the desk itself"""
     mesh.compute_vertex_normals()
     y0 = floor_height(np.asarray(mesh.vertices), np.asarray(mesh.vertex_normals))
+    if y0 is None:
+        return False, None
     cam = np.median([d.t[1] for d in scan.depth])
     return cam - y0 > min_drop, cam - y0
 
@@ -94,16 +96,20 @@ def main():
 
     print("== fuse", flush=True)
     room = fuse(scan)
+    if not len(room.triangles):
+        raise SystemExit("ARCore fusion produced no room triangles")
     raw = os.path.join(out, "room_raw.ply")
     save(room, raw)
     print(f"   {len(room.triangles)} triangles", flush=True)
 
     mesh = os.path.join(out, "room.ply")
-    floor, drop = has_floor(room, scan)
-    if floor and not args.no_floor:
+    floor, drop = (False, None) if args.no_floor else has_floor(room, scan)
+    if floor:
         step("floor", raw, mesh)
     else:
-        print(f"== floor skipped (lowest flat surface {drop:.2f} m below the camera)", flush=True)
+        reason = ("disabled" if args.no_floor else "no upward-facing surface" if drop is None
+                  else f"lowest flat surface {drop:.2f} m below the camera")
+        print(f"== floor skipped ({reason})", flush=True)
         save(room, mesh)
 
     refined = None
