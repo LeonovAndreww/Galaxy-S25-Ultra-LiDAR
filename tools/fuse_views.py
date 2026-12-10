@@ -18,6 +18,7 @@ from dataclasses import replace
 import numpy as np
 from PIL import Image
 
+from calibration import depth_scale
 import s25raw
 from compare_depth import rotation
 from reconstruct import CROP, volume, integrate, edges, clean, colorize, holdout_error, save
@@ -92,8 +93,7 @@ def main():
     fill = sys.argv[sys.argv.index("--fill") + 1] if "--fill" in sys.argv else None
     src, out, files = args[0], args[1], args[2:]
     scan = s25raw.load(src)
-    ratios = np.concatenate([a / b for a, b in scan.calib]) if scan.calib else np.ones(1)
-    scale = float(np.clip(np.median(ratios), 0.93, 1.07))
+    scale = depth_scale(scan.calib)
     held = [(d, scale) for i, d in enumerate(scan.depth) if i % 10 == 5]
     by_ts = {p.ts: replace(p, cy=p.cy - CROP) for p in scan.photos}
     for f in files:

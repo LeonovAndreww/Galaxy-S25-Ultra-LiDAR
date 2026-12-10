@@ -16,6 +16,7 @@ import numpy as np
 import open3d as o3d
 from PIL import Image
 
+from calibration import depth_scale
 import s25raw
 from compare_depth import Net, rotation, depth_points, project, sample, fit
 
@@ -226,8 +227,7 @@ def main():
     os.makedirs(out, exist_ok=True)
     nets = dict(a.split("=", 1) for a in sys.argv[3:] if "=" in a)
     scan = s25raw.load(src)
-    ratios = np.concatenate([a / b for a, b in scan.calib]) if scan.calib else np.ones(1)
-    scale = float(np.clip(np.median(ratios), 0.93, 1.07))
+    scale = depth_scale(scan.calib)
     print(f"ToF scale {scale:.4f}, depth frames {len(scan.depth)}, photos {len(scan.photos)}")
     fuse = [d for i, d in enumerate(scan.depth) if i % 10 != 5]
     held = [(d, scale) for i, d in enumerate(scan.depth) if i % 10 == 5]

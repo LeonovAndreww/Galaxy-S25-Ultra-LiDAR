@@ -27,6 +27,7 @@ import open3d as o3d
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
+from calibration import depth_scale
 import s25raw  # noqa: E402
 import refine_poses  # noqa: E402
 from floor import floor_height  # noqa: E402
@@ -46,8 +47,7 @@ def step(name, *args):
 
 
 def fuse(scan, voxel=0.006, min_conf=60):
-    ratios = np.concatenate([a / b for a, b in scan.calib]) if scan.calib else np.ones(1)
-    scale = float(np.clip(np.median(ratios), 0.93, 1.07))
+    scale = depth_scale(scan.calib)
     vol = volume(voxel)
     for d in scan.depth:
         z = d.depth.astype(np.float32) * 0.001 * scale

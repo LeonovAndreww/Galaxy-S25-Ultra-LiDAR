@@ -20,6 +20,7 @@ from dataclasses import replace
 import numpy as np
 from PIL import Image
 
+from calibration import depth_scale
 import s25raw
 from compare_depth import rotation, depth_points, project, sample, fit
 from reconstruct import CROP
@@ -50,8 +51,7 @@ def main():
     every = option("--every", 6)
     max_depth = option("--max-depth", 1.4)
     scan = s25raw.load(src)
-    ratios = np.concatenate([a / b for a, b in scan.calib]) if scan.calib else np.ones(1)
-    scale = float(np.clip(np.median(ratios), 0.93, 1.07))
+    scale = depth_scale(scan.calib)
     depth_ts = np.array([d.ts for d in scan.depth], np.int64)
     photos = [replace(p, cy=p.cy - CROP) for p in scan.photos[::every]]
     images = [np.asarray(Image.open(io.BytesIO(p.jpeg)).convert("RGB"))[CROP:384 - CROP] for p in photos]

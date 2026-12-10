@@ -14,6 +14,7 @@ import sys, time
 import numpy as np
 import open3d as o3d
 
+from calibration import depth_scale
 import s25raw
 from compare_depth import rotation
 from reconstruct import volume, integrate, edges
@@ -127,8 +128,7 @@ def main():
     src, out = sys.argv[1], sys.argv[2]
     n = int(sys.argv[sys.argv.index("--frames") + 1]) if "--frames" in sys.argv else 20
     scan = s25raw.load(src)
-    ratios = np.concatenate([a / b for a, b in scan.calib]) if scan.calib else np.ones(1)
-    scale = float(np.clip(np.median(ratios), 0.93, 1.07))
+    scale = depth_scale(scan.calib)
 
     # cut fragments every n frames, and also wherever the pose jumps
     groups, cur = [], []
