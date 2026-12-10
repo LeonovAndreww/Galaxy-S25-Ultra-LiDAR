@@ -153,7 +153,9 @@ def bake(v, tri, uv, photos, images, size):
     n = len(photos)
     S = np.zeros((len(tri), n), np.float32)  # how well photo k shows face f
     C = np.zeros((len(tri), n, 3), np.float32)  # colour of the face centre in photo k
-    for k, (p, img) in enumerate(zip(photos, images, strict=True)):
+    if len(photos) != len(images):
+        raise ValueError("photos and images differ in length")
+    for k, (p, img) in enumerate(zip(photos, images)):
         h, w = img.shape[:2]
         cam = (cen - p.t) @ rotation(p.q)
         z = -cam[:, 2]
