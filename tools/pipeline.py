@@ -122,7 +122,7 @@ def main():
          *(["--agree", 0.03] if refined else []))
     if refined:
         step("texture", src, os.path.join(out, "object.ply"), os.path.join(out, "object"),
-             "--faces", 300000, "--size", 8192, *extra)
+             "--faces", 150000, "--size", 8192, *extra)
     print(f"done in {(time.time() - t0) / 60:.0f} min: {out}")
 
 

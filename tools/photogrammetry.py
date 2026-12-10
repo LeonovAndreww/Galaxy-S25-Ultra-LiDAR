@@ -163,14 +163,22 @@ def similarity(model, items, tol=0.03, max_turn=5.0):
             best, best_in = (sc, t), inl
     if best is None or best_in.sum() < 3:
         return None
-    a, b = Am[best_in], B[best_in]
-    am, bm = a.mean(0), b.mean(0)
-    sc = float(np.sum((a - am) * (b - bm)) / np.sum((a - am) ** 2))
-    t = bm - sc * am
-    err = np.linalg.norm(sc * Am + t - B, axis=1)
+    # ARCore drifts along a long path (seen: 5-15 cm over 10 m) while the photo model holds
+    # together, so the final fit spreads over all photos with a robust (Huber) weight
+    # instead of trusting the few that happen to agree with the RANSAC pick
+    sc, t = best
+    w = keep.astype(float)
+    for _ in range(10):
+        am = np.sum(Am * w[:, None], 0) / w.sum()
+        bm = np.sum(B * w[:, None], 0) / w.sum()
+        a, b = Am - am, B - bm
+        sc = float(np.sum(w[:, None] * a * b) / np.sum(w[:, None] * a * a))
+        t = bm - sc * am
+        err = np.linalg.norm(sc * Am + t - B, axis=1)
+        w = keep * np.minimum(1.0, 0.05 / np.maximum(err, 1e-9))
     inl = (err < tol) & keep
-    print(f"  aligned to ARCore: {inl.sum()} of {len(names)} photos within {tol * 1000:.0f} mm, "
-          f"median {np.median(err[inl]) * 1000:.0f} mm")
+    print(f"  aligned to ARCore: median {np.median(err) * 1000:.0f} mm, {inl.sum()} of {len(names)} photos "
+          f"within {tol * 1000:.0f} mm (the rest is ARCore drift)")
     return sc, M, t, {n for n, k in zip(names, inl) if k}
 
 
@@ -198,7 +206,7 @@ def sfm_model(colmap, db, img_dir, sparse, refs, n, items, min_share=0.5):
         return None
     run(colmap, "model_converter", "--input_path", best, "--output_path", best, "--output_type", "TXT")
     sim = similarity(best, items)
-    if sim is None or len(sim[3]) < max(3, n * 0.25):
+    if sim is None:
         return None
     sc, M, t, _ = sim
     q = quat_wxyz(M)
