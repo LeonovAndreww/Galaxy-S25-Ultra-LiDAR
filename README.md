@@ -124,6 +124,20 @@ python tools/dense_stereo.py out/colmap/dense --colmap PATH_TO_COLMAP --output s
   object in the clouds; more points may be background or noise. For a second comparison, change one tolerance at a time, e.g.
   `--max-depth-error 0.02` (COLMAP default: 0.01).
 
+To see **where** matching failed on the object, put black/white PNG masks in a
+separate directory. Each mask must match its undistorted image in
+`out/colmap/dense/images/` pixel for pixel. Append `.png` to the full image name
+(for example, use `f0000.jpg.png` for `f0000.jpg`).
+
+```text
+python tools/dense_stereo.py out/colmap/dense --object-masks masks --object-report coverage.json --object-overlays coverage-preview
+```
+
+Cyan means the object pixel has a finite positive depth; orange means it does not.
+Background pixels stay unchanged. Photometric and geometric maps get separate PNGs.
+A missing map has no PNG and appears as null in the report. The colors show
+coverage, not whether the depth is correct. Use new paths for the report and overlays.
+
 If the object has weak texture, try a fresh run with `--stereo-profile weak-texture`.
 This uses a larger matching window without disabling geometric checks; it can blur thin
 detail. If the sparse tracks mostly lie on the background and you know the subject's
