@@ -102,6 +102,26 @@ $apk = (Get-ChildItem .\build\outputs\apk\debug\*.apk | Select-Object -First 1).
 
 ### Diagnosing PC photogrammetry
 
+To check whether small and full JPEGs in an existing capture agree on the image
+grid, start by counting exact sensor timestamp matches. The streams use
+different capture gates, so a recording can have few or no pairs.
+
+```text
+python tools/photo_grid_audit.py scan.s25raw --count-only
+python -m pip install opencv-python-headless
+python tools/photo_grid_audit.py scan.s25raw > photo-grid.json
+```
+
+The audit compares the full JPEG resized to 512×384 against the original,
+uncropped small JPEG. It reports residuals from the nominal resize and an
+affine fit using widely spread matches, all in small-image pixels. Look for
+a repeatable shift, scale or shear across well-covered pairs rather than a
+low fitted error on one frame. The small-photo source (CPU or GPU fallback)
+is not stored; repeated borders and areas without matches remain untested.
+This compares two RGB rasters, not absolute focal length, pose, or depth.
+It does not modify the scan or any reconstruction settings.
+
+
 Use a **new, nonexistent output directory** for each reconstruction. COLMAP can skip
 existing depth maps, and numbered photo filenames are reused across scans.
 
