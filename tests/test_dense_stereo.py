@@ -1,3 +1,4 @@
+import json
 import subprocess
 import sys
 import unittest
@@ -6,6 +7,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import numpy as np
+from PIL import Image
 
 TOOLS = Path(__file__).resolve().parents[1] / "tools"
 sys.path.insert(0, str(TOOLS))
@@ -36,6 +38,29 @@ class DenseStereoTest(unittest.TestCase):
             self.assertIn("4 valid depth samples", result.stdout)
             self.assertIn("1 valid depth samples", result.stdout)
             self.assertIn("b.jpg", result.stdout)
+
+    def test_subject_and_background_are_reported_separately(self):
+        with TemporaryDirectory() as tmp:
+            dense = Path(tmp)
+            paths = [dense / "stereo/depth_maps", dense / "images", dense / "masks"]
+            for path in paths:
+                path.mkdir(parents=True)
+            (dense / "stereo/fusion.cfg").write_text("a.jpg\nb.jpg\n", encoding="utf-8")
+            Image.new("L", (2, 2)).save(paths[1] / "a.jpg")
+            Image.fromarray(np.array([[255, 255], [0, 0]], np.uint8)).save(paths[2] / "a.jpg.png")
+            write_map(paths[0] / "a.jpg.geometric.bin", [0, np.nan, .5, .6])
+            out = dense / "report.json"
+            subprocess.run([sys.executable, str(TOOLS / "dense_stereo.py"), str(dense),
+                            "--object-masks", str(paths[2]), "--object-report", str(out)],
+                           check=True, capture_output=True, text=True)
+            r = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual(r["missing_masks"], ["b.jpg"])
+            self.assertEqual(r["views"]["a.jpg"], {
+                "object_pixels": 2, "background_pixels": 2,
+                "maps": {"photometric": None, "geometric": {"object_valid": 0, "background_valid": 2}}})
+            Image.new("L", (3, 2), 255).save(paths[2] / "a.jpg.png")
+            with self.assertRaisesRegex(ValueError, "undistorted image grid"):
+                dense_stereo.object_report(dense, paths[2])
 
     def test_rejects_truncated_depth_map(self):
         with TemporaryDirectory() as tmp:

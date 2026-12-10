@@ -1,6 +1,7 @@
 """Inspect COLMAP maps and compare fusion settings without rerunning PatchMatch."""
 
 import argparse
+import json
 import math
 from pathlib import Path
 import subprocess
@@ -26,8 +27,8 @@ def run_colmap(colmap, *args, log=None):
     return output
 
 
-def read_coverage(path):
-    """Count finite positive Z values in one COLMAP float32 depth map."""
+def read_depth_map(path):
+    """Decode camera Z from one single-channel COLMAP depth map."""
     with path.open("rb") as stream:
         header = bytearray()
         while header.count(b"&") < 3:
@@ -41,13 +42,62 @@ def read_coverage(path):
         if path.stat().st_size - stream.tell() != 4 * width * height:
             raise ValueError(f"Invalid COLMAP depth map size: {path}")
         depth = np.fromfile(stream, dtype="<f4")
+    if channels != 1:
+        raise ValueError(f"Expected one depth channel: {path}")
+    return depth.reshape(height, width)
+
+
+def read_coverage(path):
+    depth = read_depth_map(path)
     return int(np.count_nonzero(np.isfinite(depth) & (depth > 0))), depth.size
+
+
+def object_report(workspace, masks):
+    """Compare the subject and background on the exact undistorted pixel grid."""
+    from PIL import Image
+
+    images = workspace / "images"
+    maps = workspace / "stereo" / "depth_maps"
+    result = {"views": {}, "missing_masks": []}
+    for name in fusion_names(workspace):
+        mask_path = masks / (name + ".png")
+        if not mask_path.is_file():
+            result["missing_masks"].append(name)
+            continue
+        with Image.open(mask_path) as image:
+            mask = np.asarray(image.convert("L")) >= 128
+        with Image.open(images / name) as image:
+            shape = image.height, image.width
+        if mask.shape != shape:
+            raise ValueError(f"{mask_path}: mask must match the undistorted image grid {shape[1]}x{shape[0]}")
+        if not mask.any():
+            raise ValueError(f"{mask_path}: mask contains no object pixels")
+        row = {"object_pixels": int(mask.sum()), "background_pixels": int((~mask).sum()), "maps": {}}
+        for kind in INPUT_TYPES:
+            path = maps / f"{name}.{kind}.bin"
+            if not path.is_file():
+                row["maps"][kind] = None
+                continue
+            depth = read_depth_map(path)
+            if depth.shape != mask.shape:
+                raise ValueError(f"{path}: use an undistorted workspace with depth maps on the same pixel grid")
+            valid = np.isfinite(depth) & (depth > 0)
+            row["maps"][kind] = {"object_valid": int((valid & mask).sum()),
+                                 "background_valid": int((valid & ~mask).sum())}
+        result["views"][name] = row
+    if not result["views"]:
+        raise ValueError("No masks for selected views; expected names such as f0000.jpg.png")
+    return result
+
+
+def fusion_names(workspace):
+    return [line.strip() for line in (workspace / "stereo" / "fusion.cfg").read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.lstrip().startswith("#")]
 
 
 def coverage(workspace, input_type):
     stereo = Path(workspace) / "stereo"
-    names = [line.strip() for line in (stereo / "fusion.cfg").read_text(encoding="utf-8").splitlines()
-             if line.strip() and not line.lstrip().startswith("#")]
+    names = fusion_names(Path(workspace))
     rows, missing = [], []
     for name in names:
         depth = stereo / "depth_maps" / f"{name}.{input_type}.bin"
@@ -142,6 +192,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("workspace", type=Path, help="Existing COLMAP dense directory")
     parser.add_argument("--colmap", default="colmap")
+    parser.add_argument("--object-masks", type=Path, help="Undistorted black/white PNG masks named IMAGE_NAME.png")
+    parser.add_argument("--object-report", type=Path, help="Write per-image object/background depth counts as JSON")
     parser.add_argument("--output", type=Path, help="New .ply to create; omit to only inspect depth maps")
     parser.add_argument("--input-type", choices=INPUT_TYPES, default="geometric")
     parser.add_argument("--min-support", type=int, default=DEFAULT_SUPPORT)
@@ -156,6 +208,18 @@ def main():
         parser.error("--max-normal-error must be in (0, 180]")
     if not (args.workspace / "stereo" / "fusion.cfg").is_file():
         parser.error("workspace must be the COLMAP dense directory (with stereo/fusion.cfg)")
+    if bool(args.object_masks) != bool(args.object_report):
+        parser.error("--object-masks and --object-report must be used together")
+    if args.object_report:
+        try:
+            report = object_report(args.workspace, args.object_masks)
+            with args.object_report.open("x", encoding="utf-8") as output:
+                json.dump(report, output, indent=2)
+                output.write(chr(10))
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        print(f"  Object coverage: {len(report['views'])} masked views, "
+              f"{len(report['missing_masks'])} views without masks: {args.object_report}")
     for input_type in INPUT_TYPES:
         rows = report_coverage(args.workspace, input_type)
         if args.output and input_type == args.input_type and not any(valid for _, valid, _ in rows):
