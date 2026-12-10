@@ -13,6 +13,8 @@ import argparse
 import io
 import os
 import sqlite3
+from pathlib import Path
+import shutil
 
 import numpy as np
 from PIL import Image
@@ -48,61 +50,86 @@ def qmat(qw, qx, qy, qz):
                      [2 * (qx * qz - qy * qw), 2 * (qy * qz + qx * qw), 1 - 2 * (qx * qx + qy * qy)]])
 
 
-def guard_poses(model, items, max_move=0.04, max_turn=2.0):
-    """Bundle adjustment with few, short tracks can wreck some poses (seen: half a metre).
-    ARCore is good to a few centimetres, so a refined pose that strays further is wrong: put
-    the ARCore pose back for it. Returns (photos reset, median shift in m); when most are
-    wrong the caller drops the refinement altogether."""
-    path = os.path.join(model, "images.txt")
-    lines = open(path).read().split(chr(10))
+def image_pose_rows(model):
+    """Yield COLMAP image headers, consuming each associated POINTS2D line."""
+    with (Path(model) / "images.txt").open(encoding="utf-8") as stream:
+        for line in stream:
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            values = line.strip().split(maxsplit=9)
+            if len(values) != 10 or not stream.readline():
+                raise ValueError(f"Incomplete COLMAP image record: {model}")
+            yield values
+
+
+def guarded_pose_rows(model, items, max_move=0.04, max_turn=2.0):
+    """Compare the aligned one-camera model with the recorded ARCore poses."""
     known = {name: extrinsic(p.t, p.q) for name, p, *_ in items}
-    shifts, out, reset, i = [], [], 0, 0
-    fixed = {}
-    while i < len(lines):
-        l = lines[i]
-        if l.startswith("#") or not l.strip():
-            out.append(l)
-            i += 1
-            continue
-        v = l.split()
-        r, t = qmat(*map(float, v[1:5])), np.array(list(map(float, v[5:8])))
-        e = known[v[9]]
+    shifts, rows, reset = [], [], 0
+    for values in image_pose_rows(model):
+        r = qmat(*map(float, values[1:5]))
+        t = np.asarray(values[5:8], dtype=float)
+        e = known[values[9]]
         move = np.linalg.norm(-r.T @ t - (-e[:3, :3].T @ e[:3, 3]))
         turn = np.degrees(np.arccos(np.clip((np.trace(r @ e[:3, :3].T) - 1) / 2, -1, 1)))
         shifts.append(move)
         if move > max_move or turn > max_turn:
-            q = quat_wxyz(e[:3, :3])
-            v[1:8] = [repr(float(x)) for x in (*q, *e[:3, 3])]
-            fixed[v[0]] = v[1:8]
+            values[1:8] = [repr(float(x)) for x in (*quat_wxyz(e[:3, :3]), *e[:3, 3])]
             reset += 1
-        out.append(" ".join(v))
-        out.append(lines[i + 1] if i + 1 < len(lines) else "")
-        i += 2
-    open(path, "w").write(chr(10).join(out))
-    # COLMAP 4 keeps the pose in frames.txt too (one camera: frame pose = image pose)
-    frames = os.path.join(model, "frames.txt")
-    if os.path.exists(frames):
-        rows = []
-        for l in open(frames).read().split(chr(10)):
-            v = l.split()
-            if v and not l.startswith("#") and v[-1] in fixed and v[-3] == "CAMERA":
-                v[2:9] = fixed[v[-1]]
-            rows.append(" ".join(v) if v and not l.startswith("#") else l)
-        open(frames, "w").write(chr(10).join(rows))
-    for n in ("cameras.bin", "images.bin", "points3D.bin", "frames.bin", "rigs.bin"):
-        if os.path.exists(os.path.join(model, n)):
-            os.remove(os.path.join(model, n))
-    return reset, float(np.median(shifts))
+        rows.append(" ".join(values))
+    if not rows:
+        raise SystemExit("No registered images in the aligned ARCore fallback")
+    return rows, reset, float(np.median(shifts))
+
+
+def triangulate(colmap, db, img_dir, model, output):
+    output = Path(output)
+    output.mkdir()
+    # COLMAP 4.2 point_triangulator holds existing frame poses fixed. A clean
+    # triangulation reloads correspondences from the feature database.
+    run(colmap, "point_triangulator", "--database_path", db, "--image_path", img_dir,
+        "--input_path", model, "--output_path", output, "--clear_points", 1, "--refine_intrinsics", 0)
+
+
+def finish_arcore_fallback(colmap, db, img_dir, sparse, refs, items):
+    """Publish a sparse model whose poses and tracks have been computed together."""
+    sparse = Path(sparse)
+    refined = sparse / "ba-aligned"
+    refined.mkdir()
+    run(colmap, "model_aligner", "--input_path", sparse / "b1", "--output_path", refined,
+        "--ref_images_path", refs, "--ref_is_gps", 0, "--alignment_type", "custom", "--alignment_max_error", 0.05)
+    run(colmap, "model_converter", "--input_path", refined, "--output_path", refined, "--output_type", "TXT")
+    rows, reset, shift = guarded_pose_rows(refined, items)
+    print(f"  refined poses moved {shift * 1000:.0f} mm (median), {reset} of {len(rows)} reset to ARCore")
+    selected = refined
+    if reset > len(rows) * 0.3:
+        print("  refinement unreliable, using the original ARCore triangulation")
+        selected = sparse / "t0"
+    elif reset:
+        print("  re-triangulating feature tracks with the guarded poses")
+        # These are single-camera frames: a pose-only model in COLMAP's
+        # legacy text layout is read as one trivial rig/frame per image.
+        seed = sparse / "guarded-poses"
+        seed.mkdir()
+        shutil.copyfile(refined / "cameras.txt", seed / "cameras.txt")
+        (seed / "images.txt").write_text("".join(row + "\n\n" for row in rows), encoding="utf-8")
+        (seed / "points3D.txt").touch()
+        selected = sparse / "guarded-triangulated"
+        triangulate(colmap, db, img_dir, seed, selected)
+
+    final = sparse / "aligned"
+    final.mkdir()
+    run(colmap, "model_converter", "--input_path", selected, "--output_path", final, "--output_type", "TXT")
+    with (final / "points3D.txt").open(encoding="utf-8") as points:
+        if not any(line.strip() and not line.lstrip().startswith("#") for line in points):
+            raise SystemExit(f"No sparse points in the ARCore fallback model: {final}")
+    return final
 
 
 def read_poses(model):
     """name -> (R camera_from_world, centre) of a text model"""
     out = {}
-    lines = [l for l in open(os.path.join(model, "images.txt")) if not l.startswith("#")]
-    for l in lines[::2]:
-        v = l.split()
-        if len(v) < 10:
-            continue
+    for v in image_pose_rows(model):
         r = qmat(*map(float, v[1:5]))
         out[v[9]] = (r, -r.T @ np.array(list(map(float, v[5:8]))))
     return out
@@ -295,32 +322,13 @@ def main():
         print("  structure from motion failed, refining the ARCore poses instead")
         for k in range(2):
             out = os.path.join(sparse, f"t{k}")
-            os.makedirs(out, exist_ok=True)
-            run(colmap, "point_triangulator", "--database_path", db, "--image_path", img_dir,
-                "--input_path", known if k == 0 else os.path.join(sparse, f"b{k - 1}"), "--output_path", out,
-                "--clear_points", 1, "--refine_intrinsics", 0)
+            triangulate(colmap, db, img_dir, known if k == 0 else os.path.join(sparse, f"b{k - 1}"), out)
             ba = os.path.join(sparse, f"b{k}")
             os.makedirs(ba, exist_ok=True)
-            log = run(colmap, "bundle_adjuster", "--input_path", out, "--output_path", ba,
+            run(colmap, "bundle_adjuster", "--input_path", out, "--output_path", ba,
                       "--BundleAdjustment.refine_focal_length", 0, "--BundleAdjustment.refine_principal_point", 0,
                       "--BundleAdjustment.refine_extra_params", 0)
-        final = os.path.join(sparse, "aligned")
-        os.makedirs(final, exist_ok=True)
-        run(colmap, "model_aligner", "--input_path", os.path.join(sparse, "b1"), "--output_path", final,
-            "--ref_images_path", refs, "--ref_is_gps", 0, "--alignment_type", "custom", "--alignment_max_error", 0.05)
-        # refined poses as text, for texture.py --colmap
-        run(colmap, "model_converter", "--input_path", final, "--output_path", final, "--output_type", "TXT")
-        reset, shift = guard_poses(final, items)
-        print(f"  refined poses moved {shift * 1000:.0f} mm (median), {reset} of {len(items)} reset to ARCore")
-        if reset > len(items) * 0.3:
-            # too few shared features to refine (e.g. a scan walked past instead of circled):
-            # keep the ARCore poses with the points triangulated from them
-            print("  refinement unreliable, using ARCore poses as they are")
-            run(colmap, "model_converter", "--input_path", os.path.join(sparse, "t0"), "--output_path", final,
-                "--output_type", "TXT")
-            for n in ("cameras.bin", "images.bin", "points3D.bin", "frames.bin", "rigs.bin"):
-                if os.path.exists(os.path.join(final, n)):
-                    os.remove(os.path.join(final, n))
+        final = finish_arcore_fallback(colmap, db, img_dir, sparse, refs, items)
     stats = run(colmap, "model_analyzer", "--path", final, log=os.path.join(work, "sparse.log"))
     for line in stats.splitlines():
         if any(k in line for k in ("Registered images", "Points", "Mean reprojection", "Mean track")):
