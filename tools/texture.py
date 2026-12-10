@@ -239,6 +239,13 @@ def colmap_poses(model_dir):
     from camera_rotation import quaternion
     flip = np.diag([1.0, -1.0, -1.0])
     out = {}
+    cams = {}
+    for l in open(os.path.join(model_dir, "cameras.txt")):
+        v = l.split()
+        if v and not l.startswith("#") and v[1] == "PINHOLE":
+            # COLMAP puts the first pixel centre at 0.5, the capture at 0
+            fx, fy, cx, cy = map(float, v[4:8])
+            cams[v[0]] = (int(v[2]), int(v[3]), fx, fy, cx - .5, cy - .5)
     lines = [l for l in open(os.path.join(model_dir, "images.txt")) if not l.startswith("#")]
     for l in lines[::2]:
         v = l.split()
@@ -249,7 +256,7 @@ def colmap_poses(model_dir):
                       [2 * (qx * qy + qz * qw), 1 - 2 * (qx * qx + qz * qz), 2 * (qy * qz - qx * qw)],
                       [2 * (qx * qz - qy * qw), 2 * (qy * qz + qx * qw), 1 - 2 * (qx * qx + qy * qy)]])
         centre = -r.T @ np.array([tx, ty, tz])
-        out[v[9]] = (centre, quaternion(r.T @ flip))
+        out[v[9]] = (centre, quaternion(r.T @ flip), cams.get(v[8]))
     return out
 
 
@@ -273,13 +280,16 @@ def main():
         for name, p in zip(names, items):
             if name not in refined:
                 continue
-            t, q = refined[name]
+            t, q, cam = refined[name]
             if agree:
                 r = rotation(q).T @ rotation(p.q)
                 turn = np.degrees(np.arccos(np.clip((np.trace(r) - 1) / 2, -1, 1)))
                 if np.linalg.norm(t - p.t) > agree or turn > 3:
                     continue
             p.t, p.q = t, q
+            # the capture's intrinsics are skewed (fy ~ 1.18 fx); COLMAP's are fitted
+            if cam is not None and use_full and (cam[0], cam[1]) == (p.w, p.h):
+                p.fx, p.fy, p.cx, p.cy = cam[2:]
             used += 1
         print(f"{used} photos with refined poses", flush=True)
     if use_full:

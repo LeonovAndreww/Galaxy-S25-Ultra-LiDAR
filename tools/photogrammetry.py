@@ -46,6 +46,15 @@ def frames(scan, small):
     return out
 
 
+def square_pixels(fx, fy, cx, cy, h):
+    """The S25 reports fy about 1.18 x fx, but its photos have square pixels: started
+    from square pixels, COLMAP converges to fx = fy (2495 / 2497 px on the mouse scan,
+    track length 5.4 instead of 2.5). Keep fx, which matches the 23 mm lens, and move cy
+    as the vertical scale changes. The mapper then refines focal and principal point."""
+    fx, fy, cx, cy = map(float, (fx, fy, cx, cy))
+    return fx, fx, cx, h / 2 + (cy - h / 2) * fx / fy
+
+
 def extract_calibrated_features(colmap, db, img_dir, items):
     """Share a COLMAP camera only across images with identical calibration."""
     img_dir = Path(img_dir)
@@ -57,7 +66,7 @@ def extract_calibrated_features(colmap, db, img_dir, items):
                 raise ValueError(f"{name}: JPEG size {w}x{h} does not match calibration "
                                  f"{photo.w}x{photo.h}")
             # COLMAP pixel centres start at (0.5, 0.5); capture uses (0, 0).
-            params = (float(fx), float(fy), float(cx) + .5, float(cy) + .5)
+            params = square_pixels(fx, fy, cx + .5, cy + .5, h)
             if not np.isfinite(params).all() or min(params[:2]) <= 0:
                 raise ValueError(f"{name}: invalid camera intrinsics {params}")
             image.convert("RGB").save(img_dir / name, quality=95)
@@ -258,7 +267,7 @@ def sfm_model(colmap, db, img_dir, sparse, refs, n, items, min_share=0.5):
     out = os.path.join(sparse, "sfm")
     os.makedirs(out, exist_ok=True)
     run(colmap, "mapper", "--database_path", db, "--image_path", img_dir, "--output_path", out,
-        "--Mapper.ba_refine_focal_length", 0, "--Mapper.ba_refine_principal_point", 0,
+        "--Mapper.ba_refine_focal_length", 1, "--Mapper.ba_refine_principal_point", 1,
         "--Mapper.ba_refine_extra_params", 0)
     best, count = None, 0
     for m in sorted(os.listdir(out)):
