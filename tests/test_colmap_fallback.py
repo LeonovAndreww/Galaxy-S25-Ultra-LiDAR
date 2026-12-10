@@ -1,3 +1,4 @@
+from io import BytesIO
 from pathlib import Path
 import shutil
 import sys
@@ -94,6 +95,62 @@ class GuardedFallbackTest(unittest.TestCase):
 
 @unittest.skipIf(pg is None or pycolmap is None, "Open3D and PyCOLMAP are required")
 class ColmapTriangulationTest(unittest.TestCase):
+    def test_mixed_calibrations_extract_real_features_and_write_matching_poses(self):
+        p = pycolmap
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            images = work / "images"
+            images.mkdir()
+            db_path = work / "database.db"
+            known = work / "known"
+            rng = np.random.default_rng(42)
+            scan = SimpleNamespace(full=[])
+            for i, (w, h, fx, fy) in enumerate([
+                    (320, 240, 240, 235), (200, 160, 150, 145),
+                    (320, 240, 240, 235), (320, 240, 244, 235)]):
+                image = Image.fromarray(rng.integers(0, 256, (h, w), dtype=np.uint8))
+                with BytesIO() as buf:
+                    image.save(buf, format="JPEG")
+                    scan.full.append(pg.s25raw.FullPhoto(
+                        i, np.array([i * .1, 0, 0]), np.array([0, 0, 0, 1]),
+                        fx, fy, w / 2 - .5, h / 2 - .5, w, h, buf.getvalue()))
+            items = pg.frames(scan, small=False)
+            batches = []
+
+            def extract(_colmap, stage, *args):
+                self.assertEqual(stage, "feature_extractor")
+                opts = dict(zip(args[::2], args[1::2]))
+                self.assertEqual(opts["--ImageReader.single_camera"], 1)
+                names = opts["--image_list_path"].read_text().splitlines()
+                batches.append(names)
+                p.extract_features(opts["--database_path"], opts["--image_path"], names, p.CameraMode.SINGLE,
+                                   p.ImageReaderOptions(camera_model=opts["--ImageReader.camera_model"],
+                                                        camera_params=opts["--ImageReader.camera_params"]),
+                                   p.FeatureExtractionOptions(max_image_size=opts["--FeatureExtraction.max_image_size"],
+                                                              num_threads=1), p.Device.cpu)
+
+            with patch.object(pg, "run", side_effect=extract):
+                calibration = pg.extract_calibrated_features("colmap", db_path, images, items)
+            pg.write_known_model(db_path, known, items, calibration)
+            self.assertEqual(batches, [["f0000.jpg", "f0002.jpg"], ["f0001.jpg"], ["f0003.jpg"]])
+            model = p.Reconstruction(known)
+            self.assertEqual(model.num_reg_images(), 4)
+            self.assertEqual(len(model.cameras), 3)
+            db = p.Database.open(db_path)
+            try:
+                for name, pose, fx, fy, cx, cy, _ in items:
+                    img = model.find_image_with_name(name)
+                    database_image = db.read_image_with_name(name)
+                    self.assertEqual((img.image_id, img.camera_id), (database_image.image_id, database_image.camera_id))
+                    self.assertGreater(len(db.read_keypoints(img.image_id)), 0)
+                    cam = model.camera(img.camera_id)
+                    self.assertEqual((cam.width, cam.height), (pose.w, pose.h))
+                    np.testing.assert_allclose(cam.params, [fx, fy, cx + .5, cy + .5])
+                    np.testing.assert_array_equal(cam.params, db.read_camera(img.camera_id).params)
+                    np.testing.assert_allclose(img.projection_center(), pose.t, atol=1e-10)
+            finally:
+                db.close()
+
     def test_real_colmap_retriangulates_at_the_guarded_centres(self):
         p = pycolmap
         with TemporaryDirectory() as tmp:

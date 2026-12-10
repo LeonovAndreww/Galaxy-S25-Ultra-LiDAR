@@ -10,6 +10,8 @@ estimates dense depth on the GPU, then the PC fuses it and builds a mesh.
 --center/--radius keep only photos looking at a small object, which also bounds disk use.
 """
 import argparse
+from collections import defaultdict
+from contextlib import closing
 import io
 import os
 import sqlite3
@@ -44,6 +46,65 @@ def frames(scan, small):
     return out
 
 
+def extract_calibrated_features(colmap, db, img_dir, items):
+    """Share a COLMAP camera only across images with identical calibration."""
+    img_dir = Path(img_dir)
+    groups = defaultdict(list)
+    for name, photo, fx, fy, cx, cy, load in items:
+        with load() as image:
+            w, h = image.size
+            if isinstance(photo, s25raw.FullPhoto) and (w, h) != (photo.w, photo.h):
+                raise ValueError(f"{name}: JPEG size {w}x{h} does not match calibration "
+                                 f"{photo.w}x{photo.h}")
+            # COLMAP pixel centres start at (0.5, 0.5); capture uses (0, 0).
+            params = (float(fx), float(fy), float(cx) + .5, float(cy) + .5)
+            if not np.isfinite(params).all() or min(params[:2]) <= 0:
+                raise ValueError(f"{name}: invalid camera intrinsics {params}")
+            image.convert("RGB").save(img_dir / name, quality=95)
+        groups[(w, h, *params)].append(name)
+
+    print(f"  {len(groups)} distinct photo calibrations")
+    calibrations = {}
+    for i, (calibration, names) in enumerate(groups.items()):
+        w, h, *params = calibration
+        image_list = img_dir.parent / f"camera-{i + 1}-images.txt"
+        image_list.write_text("".join(name + "\n" for name in names), encoding="utf-8")
+        run(colmap, "feature_extractor", "--database_path", db, "--image_path", img_dir,
+            "--image_list_path", image_list, "--ImageReader.camera_model", "PINHOLE",
+            "--ImageReader.single_camera", 1,
+            "--ImageReader.camera_params", ",".join(map(str, params)),
+            "--FeatureExtraction.max_image_size", max(w, h))
+        calibrations.update((name, calibration) for name in names)
+    return calibrations
+
+
+def write_known_model(db, known, items, calibrations):
+    """Write recorded camera poses with the same camera IDs as feature matching."""
+    with closing(sqlite3.connect(db)) as con:
+        images = {name: (image_id, camera_id) for name, image_id, camera_id in
+                  con.execute("SELECT name, image_id, camera_id FROM images")}
+    missing = calibrations.keys() - images.keys()
+    if missing:
+        raise SystemExit("COLMAP did not extract photos: " + ", ".join(sorted(missing)))
+    cameras = {}
+    rows = []
+    for name, photo, *_ in items:
+        image_id, camera_id = images[name]
+        calibration = calibrations[name]
+        if cameras.setdefault(camera_id, calibration) != calibration:
+            raise SystemExit(f"COLMAP reused camera {camera_id} for incompatible photos")
+        e = extrinsic(photo.t, photo.q)
+        q = quat_wxyz(e[:3, :3])
+        rows.append(f"{image_id} {' '.join(map(str, (*q, *e[:3, 3])))} {camera_id} {name}\n\n")
+    known = Path(known)
+    known.mkdir()
+    (known / "cameras.txt").write_text("".join(
+        f"{camera_id} PINHOLE {' '.join(map(str, calibration))}\n"
+        for camera_id, calibration in sorted(cameras.items())), encoding="utf-8")
+    (known / "images.txt").write_text("".join(rows), encoding="utf-8")
+    (known / "points3D.txt").touch()
+
+
 def qmat(qw, qx, qy, qz):
     return np.array([[1 - 2 * (qy * qy + qz * qz), 2 * (qx * qy - qz * qw), 2 * (qx * qz + qy * qw)],
                      [2 * (qx * qy + qz * qw), 1 - 2 * (qx * qx + qz * qz), 2 * (qy * qz - qx * qw)],
@@ -63,7 +124,7 @@ def image_pose_rows(model):
 
 
 def guarded_pose_rows(model, items, max_move=0.04, max_turn=2.0):
-    """Compare the aligned one-camera model with the recorded ARCore poses."""
+    """Compare the aligned single-camera-frame model with the recorded ARCore poses."""
     known = {name: extrinsic(p.t, p.q) for name, p, *_ in items}
     shifts, rows, reset = [], [], 0
     for values in image_pose_rows(model):
@@ -108,7 +169,7 @@ def finish_arcore_fallback(colmap, db, img_dir, sparse, refs, items):
     elif reset:
         print("  re-triangulating feature tracks with the guarded poses")
         # These are single-camera frames: a pose-only model in COLMAP's
-        # legacy text layout is read as one trivial rig/frame per image.
+        # legacy text layout is read as one trivial rig per camera and one frame per image.
         seed = sparse / "guarded-poses"
         seed.mkdir()
         shutil.copyfile(refined / "cameras.txt", seed / "cameras.txt")
@@ -275,40 +336,15 @@ def main():
     create_output(work)
     img_dir = os.path.join(work, "images")
     os.makedirs(img_dir, exist_ok=True)
-    for name, p, *_rest, load in items:
-        path = os.path.join(img_dir, name)
-        with load() as image:
-            image.convert("RGB").save(path, quality=95)
-    with Image.open(os.path.join(img_dir, items[0][0])) as image:
-        w, h = image.size
-    fx, fy, cx, cy = (float(np.median([it[k] for it in items])) for k in (2, 3, 4, 5))
-
     db = os.path.join(work, "database.db")
-    run(colmap, "feature_extractor", "--database_path", db, "--image_path", img_dir,
-        "--ImageReader.camera_model", "PINHOLE", "--ImageReader.single_camera", 1,
-        "--ImageReader.camera_params", f"{fx},{fy},{cx},{cy}",
-        "--FeatureExtraction.max_image_size", max(w, h))
+    calibrations = extract_calibrated_features(colmap, db, img_dir, items)
+    known = os.path.join(work, "known")
+    write_known_model(db, known, items, calibrations)
     if len(items) <= 200:
         run(colmap, "exhaustive_matcher", "--database_path", db)
     else:
         run(colmap, "sequential_matcher", "--database_path", db, "--SequentialMatching.overlap", 25)
 
-    # the known model: ids as the database assigned them, poses world -> OpenCV camera
-    con = sqlite3.connect(db)
-    ids = dict(con.execute("SELECT name, image_id FROM images").fetchall())
-    cam_id = con.execute("SELECT camera_id FROM cameras").fetchone()[0]
-    con.close()
-    known = os.path.join(work, "known")
-    os.makedirs(known, exist_ok=True)
-    with open(os.path.join(known, "cameras.txt"), "w") as f:
-        f.write(f"{cam_id} PINHOLE {w} {h} {fx} {fy} {cx} {cy}\n")
-    with open(os.path.join(known, "images.txt"), "w") as f:
-        for name, p, *_ in items:
-            e = extrinsic(p.t, p.q)
-            q = quat_wxyz(e[:3, :3])
-            t = e[:3, 3]
-            f.write(f"{ids[name]} {q[0]} {q[1]} {q[2]} {q[3]} {t[0]} {t[1]} {t[2]} {cam_id} {name}\n\n")
-    open(os.path.join(known, "points3D.txt"), "w").close()
     # camera centres in the scan frame: bundle adjustment has a free gauge (it drifts and
     # rescales the whole model), so the result is put back onto these by a similarity
     refs = os.path.join(work, "camera_centres.txt")
