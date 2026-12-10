@@ -82,6 +82,8 @@ public final class CaptureRegression {
         } finally {
             first.close();
             second.close();
+            first.file.delete();
+            second.file.delete();
             directory.delete();
         }
         System.out.println("Capture regression checks passed");

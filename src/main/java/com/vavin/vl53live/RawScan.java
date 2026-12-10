@@ -40,7 +40,8 @@ final class RawScan {
 
     /** Writes records on its own thread; when the disk falls behind, depth frames are skipped first. */
     static final class Writer implements Closeable {
-        private static final int MAX_PENDING = 48;
+        private static final int MAX_PENDING = 48, RESERVED_SENSOR_SLOTS = 16;
+        private Future<Boolean> completion;
         final File file;
         private final DataOutputStream out;
         private final ExecutorService io = Executors.newSingleThreadExecutor(r -> new Thread(r, "raw-scan"));
@@ -79,25 +80,29 @@ final class RawScan {
         boolean ok() { return !failed && !closed; }
 
         private interface Job { void run(DataOutputStream o) throws IOException; }
-        private boolean submit(Job job, boolean droppable) {
-            if (!ok()) return false;
-            if (droppable && pending.get() >= MAX_PENDING) { skipped++; return false; }
-            pending.incrementAndGet();
-            try {
-                io.execute(() -> {
-                    try { if (!failed) job.run(out); }
-                    catch (IOException | RuntimeException e) { failed = true; }
-                    finally { pending.decrementAndGet(); }
-                });
-                return true;
-            }
-            catch (RejectedExecutionException e) {
-                pending.decrementAndGet();
-                return false;
-            }
+        // Admission and the finalizer are scheduled under the writer monitor. Only
+        // the I/O worker touches the stream after its header is written.
+        private boolean submit(Job job, boolean bulk) {
+            return submit(job, bulk, () -> {});
         }
 
-        void tof(DepthFrame f, float[] t, float[] q, int near, int limit, float angle, boolean fast) {
+        private boolean submit(Job job, boolean bulk, Runnable release) {
+            if (!ok()) return false;
+            int limit = bulk ? MAX_PENDING - RESERVED_SENSOR_SLOTS : MAX_PENDING;
+            if (pending.get() >= limit) { skipped++; return false; }
+            pending.incrementAndGet();
+            io.execute(() -> {
+                try { if (!failed) job.run(out); }
+                catch (IOException | RuntimeException e) { failed = true; }
+                finally {
+                    release.run();
+                    pending.decrementAndGet();
+                }
+            });
+            return true;
+        }
+
+        synchronized void tof(DepthFrame f, float[] t, float[] q, int near, int limit, float angle, boolean fast) {
             int[] mm = f.mm.clone(), flags = f.flags.clone();
             float[] tt = t.clone(), qq = q.clone();
             long ts = f.timeNs;
@@ -109,7 +114,7 @@ final class RawScan {
                 for (int i = 0; i < 64; i++) { o.writeShort(mm[i]); o.writeByte(flags[i]); }
             }, false)) tof++;
         }
-        void calibration(float[] tofM, float[] arM, int n) {
+        synchronized void calibration(float[] tofM, float[] arM, int n) {
             float[] a = Arrays.copyOf(tofM, n), b = Arrays.copyOf(arM, n);
             submit(o -> {
                 o.writeByte(CALIB);
@@ -117,7 +122,7 @@ final class RawScan {
                 writeFloats(o, a); writeFloats(o, b);
             }, false);
         }
-        void depth(long ts, short[] depthMm, byte[] conf, short[] dense, int w, int h, float fx, float fy, float cx, float cy,
+        synchronized void depth(long ts, short[] depthMm, byte[] conf, short[] dense, int w, int h, float fx, float fy, float cx, float cy,
                    float[] t, float[] q) {
             if (submit(o -> {
                 o.writeByte(DEPTH);
@@ -131,7 +136,7 @@ final class RawScan {
                 if (dense != null) writeShorts(o, dense);
             }, true)) depth++;
         }
-        void photo(PhotoMesh.Frame f) {
+        synchronized void photo(PhotoMesh.Frame f) {
             if (submit(o -> {
                 byte[] jpeg = codec.encode(f.rgb, PhotoMesh.W, PhotoMesh.H);
                 if (jpeg == null) return;
@@ -141,7 +146,7 @@ final class RawScan {
                 o.writeFloat(f.fx); o.writeFloat(f.fy); o.writeFloat(f.cx); o.writeFloat(f.cy);
                 o.writeInt(jpeg.length);
                 o.write(jpeg);
-            }, false)) photos++;
+            }, true)) photos++;
         }
         /** A full-resolution camera frame, already JPEG: for photogrammetry on a PC. */
         synchronized boolean fullPhoto(long ts, float[] t, float[] q, float fx, float fy, float cx, float cy, int w, int h, byte[] jpeg) {
@@ -155,30 +160,48 @@ final class RawScan {
                 o.writeFloat(fx); o.writeFloat(fy); o.writeFloat(cx); o.writeFloat(cy);
                 o.writeInt(w); o.writeInt(h);
                 o.writeInt(jpeg.length);
-                try { o.write(jpeg); }
-                finally { pendingFull.addAndGet(-jpeg.length); }
-            }, true)) { full++; return true; }
+                o.write(jpeg);
+            }, true, () -> pendingFull.addAndGet(-jpeg.length))) { full++; return true; }
             pendingFull.addAndGet(-jpeg.length);
             return false;
         }
-        /** Finishes the file. Returns false if anything failed (the partial file is deleted). */
-        boolean finish() {
-            if (closed) return !failed;
-            submit(o -> o.writeByte(END), false);
+        private synchronized Future<Boolean> complete(boolean keep) {
+            if (completion != null) return completion;
             closed = true;
+            completion = io.submit(() -> {
+                try {
+                    if (keep && !failed) out.writeByte(END);
+                } catch (IOException e) {
+                    failed = true;
+                } finally {
+                    try { out.close(); }
+                    catch (IOException e) { failed = true; }
+                }
+                boolean saved = keep && !failed && tof > 0;
+                if (!saved) file.delete();
+                return saved;
+            });
             io.shutdown();
-            try { io.awaitTermination(30, TimeUnit.SECONDS); }
-            catch (InterruptedException e) { Thread.currentThread().interrupt(); }
-            try { out.close(); }
-            catch (IOException e) { failed = true; }
-            if (failed || tof == 0) file.delete();
-            return !failed && tof > 0;
+            return completion;
         }
+
+        private static boolean await(Future<Boolean> completion) {
+            try { return completion.get(30, TimeUnit.SECONDS); }
+            catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            catch (TimeoutException | ExecutionException e) {
+                // Never close the stream from the waiter while the writer still owns it.
+            }
+            return false;
+        }
+
+        /** Reports success only once the I/O worker has drained and closed the file. */
+        boolean finish() {
+            return await(complete(true));
+        }
+
+        /** Discards an unfinished scan. Closing an already finalized scan is a no-op. */
         @Override public void close() {
-            closed = true;
-            io.shutdownNow();
-            try { out.close(); } catch (IOException ignored) {}
-            file.delete();
+            await(complete(false));
         }
     }
 
