@@ -30,6 +30,8 @@ def option(name, default):
 
 
 def sharpness(rgb):
+    if min(rgb.shape[:2]) < 3:
+        return 0.0
     g = rgb.mean(2)
     return float(np.var(g[1:-1, 2:] + g[1:-1, :-2] + g[2:, 1:-1] + g[:-2, 1:-1] - 4 * g[1:-1, 1:-1]))
 
@@ -42,6 +44,33 @@ def photo_sharpness_weights(images):
         return np.ones_like(scores)
     reference = np.median(positive)
     return np.sqrt(np.clip(scores / reference, 0.25 ** 2, 4.0 ** 2))
+
+
+def load_full_photo(photo, downscale=None):
+    """Decode one photo and keep its calibration in pixel-centre coordinates."""
+    with Image.open(io.BytesIO(photo.jpeg)) as source:
+        if source.size != (photo.w, photo.h):
+            raise ValueError(f"JPEG size {source.size} does not match calibration {photo.w}x{photo.h}")
+        image = source.convert("RGB")
+    if downscale is not None and downscale < 1:
+        raise ValueError("--downscale must be positive")
+    k = downscale if downscale is not None else max(1, round(photo.w / 2040))
+    w, h = max(1, photo.w // k), max(1, photo.h // k)
+    if (w, h) != image.size:
+        image = image.resize((w, h), Image.Resampling.LANCZOS)
+    sx, sy = w / photo.w, h / photo.h
+    return replace(photo, w=w, h=h, fx=photo.fx * sx, fy=photo.fy * sy,
+                   cx=(photo.cx + .5) * sx - .5, cy=(photo.cy + .5) * sy - .5), np.asarray(image)
+
+
+def bilinear_rgb(img, u, v):
+    h, w = img.shape[:2]
+    u, v = np.clip(u, 0, w - 1), np.clip(v, 0, h - 1)
+    x, y = u.astype(int), v.astype(int)
+    x1, y1 = np.minimum(x + 1, w - 1), np.minimum(y + 1, h - 1)
+    du, dv = (u - x)[:, None], (v - y)[:, None]
+    return ((img[y, x] * (1 - du) + img[y, x1] * du) * (1 - dv)
+            + (img[y1, x] * (1 - du) + img[y1, x1] * du) * dv)
 
 
 def pick(photos, images, count):
@@ -114,7 +143,6 @@ def photo_gains(S, C, best, rounds=4):
 def bake(v, tri, uv, photos, images, size):
     """one best photo per face (no averaging, so detail stays sharp); atlas size x size"""
     from compare_depth import rotation
-    h, w = images[0].shape[:2]
     a, b, c = v[tri[:, 0]], v[tri[:, 1]], v[tri[:, 2]]
     cen = (a + b + c) / 3
     nrm = np.cross(b - a, c - a)
@@ -125,7 +153,8 @@ def bake(v, tri, uv, photos, images, size):
     n = len(photos)
     S = np.zeros((len(tri), n), np.float32)  # how well photo k shows face f
     C = np.zeros((len(tri), n, 3), np.float32)  # colour of the face centre in photo k
-    for k, p in enumerate(photos):
+    for k, (p, img) in enumerate(zip(photos, images, strict=True)):
+        h, w = img.shape[:2]
         cam = (cen - p.t) @ rotation(p.q)
         z = -cam[:, 2]
         ok = z > 0.08
@@ -147,10 +176,7 @@ def bake(v, tri, uv, photos, images, size):
         s = vis * facing ** 2 / np.maximum(dist, 0.15) ** 2 * sharp[k] * np.clip(edge / (w * 0.08), 0.3, 1)
         s[facing < 0.25] = 0
         S[i, k] = s
-        img = images[k]
-        iu = np.clip(u[i].astype(int), 0, w - 1)
-        iv = np.clip(y[i].astype(int), 0, h - 1)
-        C[i, k] = img[iv, iu]
+        C[i, k] = bilinear_rgb(img, u[i], y[i])
     best = choose_photos(S, tri)
     gain = photo_gains(S, C, best)
     print(f"  photo gains {np.round(np.percentile(gain.mean(1), [5, 50, 95]), 2)}", flush=True)
@@ -179,13 +205,12 @@ def bake(v, tri, uv, photos, images, size):
         X = l0[:, None] * a[f] + l1[:, None] * b[f] + l2[:, None] * c[f]
         cam = (X - p.t) @ rotation(p.q)
         z = -cam[:, 2]
-        u = np.clip(p.fx * cam[:, 0] / z + p.cx - 0.5, 0, w - 1.001)
-        yy = np.clip(-p.fy * cam[:, 1] / z + p.cy - 0.5, 0, h - 1.001)
-        iu, iv = u.astype(int), yy.astype(int)
-        fu, fv = (u - iu)[:, None], (yy - iv)[:, None]
-        col = (img[iv, iu] * (1 - fu) * (1 - fv) + img[iv, iu + 1] * fu * (1 - fv)
-               + img[iv + 1, iu] * (1 - fu) * fv + img[iv + 1, iu + 1] * fu * fv)
-        tx, ty = xs.ravel()[inside], ys.ravel()[inside]
+        visible = z > 0.08
+        z, cam = z[visible], cam[visible]
+        u = p.fx * cam[:, 0] / z + p.cx
+        yy = -p.fy * cam[:, 1] / z + p.cy
+        col = bilinear_rgb(img, u, yy)
+        tx, ty = xs.ravel()[inside][visible], ys.ravel()[inside][visible]
         tex[size - 1 - ty, tx] = np.clip(col * gain[best[f]], 0, 255).astype(np.uint8)  # OBJ v axis points up
         filled[size - 1 - ty, tx] = True
     # grow charts a few texels so filtering does not pull in black
@@ -234,10 +259,12 @@ def main():
     if "--poses" in sys.argv:
         import refine_poses
         refine_poses.apply(scan, sys.argv[sys.argv.index("--poses") + 1])
+    use_full = scan.full and "--small" not in sys.argv
     if "--colmap" in sys.argv:
         refined = colmap_poses(option("--colmap", ""))
-        names = [f"f{i:04d}.jpg" for i in range(len(scan.full))] if scan.full and "--small" not in sys.argv             else [f"p{i:04d}.jpg" for i in range(len(scan.photos))]
-        items = scan.full if names[0].startswith("f") else scan.photos
+        items = scan.full if use_full else scan.photos
+        prefix = "f" if use_full else "p"
+        names = (f"{prefix}{i:04d}.jpg" for i in range(len(items)))
         from compare_depth import rotation
         agree = option("--agree", 0.0)
         used = 0
@@ -253,30 +280,30 @@ def main():
             p.t, p.q = t, q
             used += 1
         print(f"{used} photos with refined poses", flush=True)
-    if scan.full and "--small" not in sys.argv:
+    if use_full:
         # work at about 2000 px wide: sharper than any texel of the atlas needs
-        k = option("--downscale", max(1, round(scan.full[0].w / 2040)))
+        k = option("--downscale", 1) if "--downscale" in sys.argv else None
         # choose on thumbnails, then decode only the chosen photos at working size
         thumbs = []
         for p in scan.full:
-            im = Image.open(io.BytesIO(p.jpeg))
-            im.draft("RGB", (p.w // 8, p.h // 8))
-            thumbs.append(np.asarray(im.convert("RGB")))
+            with Image.open(io.BytesIO(p.jpeg)) as im:
+                im.draft("RGB", (max(1, p.w // 8), max(1, p.h // 8)))
+                thumbs.append(np.asarray(im.convert("RGB")))
         idx = pick(scan.full, thumbs, count)
         photos, images = [], []
         for i in idx:
-            p = scan.full[i]
-            im = Image.open(io.BytesIO(p.jpeg)).convert("RGB")
-            if k > 1:
-                im = im.resize((p.w // k, p.h // k), Image.LANCZOS)
-            photos.append(replace(p, fx=p.fx / k, fy=p.fy / k, cx=(p.cx + .5) / k - .5, cy=(p.cy + .5) / k - .5))
-            images.append(np.asarray(im))
+            photo, image = load_full_photo(scan.full[i], k)
+            photos.append(photo)
+            images.append(image)
         idx = list(range(len(photos)))
-        print(f"{len(photos)} full-resolution photos at {images[0].shape[1]}x{images[0].shape[0]}", flush=True)
+        resolutions = ", ".join(f"{w}x{h}" for w, h in sorted({(p.w, p.h) for p in photos}))
+        print(f"{len(photos)} full-resolution photos at {resolutions}", flush=True)
     else:
         photos = [replace(p, cy=p.cy - CROP) for p in scan.photos]
         images = [np.asarray(Image.open(io.BytesIO(p.jpeg)).convert("RGB"))[CROP:384 - CROP] for p in scan.photos]
         idx = pick(photos, images, count)
+    if not idx:
+        raise SystemExit("No photos selected for the texture atlas")
     mesh = o3d.io.read_triangle_mesh(mesh_path)
     if len(mesh.triangles) > faces:
         mesh = mesh.simplify_quadric_decimation(faces)
@@ -302,7 +329,6 @@ def main():
                                      o3d.utility.Vector3iVector(faces_uv.astype(np.int32)))
     mesh.compute_vertex_normals()
     print(f"uv atlas done ({time.time() - t0:.0f}s)", flush=True)
-    h, w = images[0].shape[:2]
     v = np.asarray(mesh.vertices)
     tri = np.asarray(mesh.triangles)
     uv = uvs[faces_uv]  # (F,3,2)
