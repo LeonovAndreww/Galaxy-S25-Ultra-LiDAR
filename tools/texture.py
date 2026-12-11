@@ -140,7 +140,7 @@ def photo_gains(S, C, best, rounds=4):
     return np.clip(gain, 0.6, 1.6)
 
 
-def bake(v, tri, uv, photos, images, size):
+def bake(v, tri, uv, photos, images, size, blend=1):
     """one best photo per face (no averaging, so detail stays sharp); atlas size x size"""
     from compare_depth import rotation
     a, b, c = v[tri[:, 0]], v[tri[:, 1]], v[tri[:, 2]]
@@ -205,15 +205,23 @@ def bake(v, tri, uv, photos, images, size):
             continue
         l0, l1, l2 = l0[inside], l1[inside], l2[inside]
         X = l0[:, None] * a[f] + l1[:, None] * b[f] + l2[:, None] * c[f]
-        cam = (X - p.t) @ rotation(p.q)
-        z = -cam[:, 2]
-        visible = z > 0.08
-        z, cam = z[visible], cam[visible]
-        u = p.fx * cam[:, 0] / z + p.cx
-        yy = -p.fy * cam[:, 1] / z + p.cy
-        col = bilinear_rgb(img, u, yy)
-        tx, ty = xs.ravel()[inside][visible], ys.ravel()[inside][visible]
-        tex[size - 1 - ty, tx] = np.clip(col * gain[best[f]], 0, 255).astype(np.uint8)  # OBJ v axis points up
+        # blend > 1: a low quantile over the face's best photos: highlights only add light, so this
+        # drops them and evens out exposure on shiny or dark plastic; otherwise the single best photo
+        ks = [best[f]]
+        if blend > 1:
+            order = np.argsort(-S[f])
+            ks = [k for k in order[:blend] if S[f, k] > 0.1 * S[f, order[0]]] or ks
+        cols = []
+        for k in ks:
+            p, img = photos[k], images[k]
+            cam = (X - p.t) @ rotation(p.q)
+            z = np.maximum(-cam[:, 2], 0.08)
+            u = np.clip(p.fx * cam[:, 0] / z + p.cx, 0, img.shape[1] - 1)
+            yy = np.clip(-p.fy * cam[:, 1] / z + p.cy, 0, img.shape[0] - 1)
+            cols.append(bilinear_rgb(img, u, yy) * gain[k])
+        col = np.quantile(np.stack(cols), 0.3, axis=0) if len(cols) > 2 else np.median(np.stack(cols), 0)
+        tx, ty = xs.ravel()[inside], ys.ravel()[inside]
+        tex[size - 1 - ty, tx] = np.clip(col, 0, 255).astype(np.uint8)  # OBJ v axis points up
         filled[size - 1 - ty, tx] = True
     # grow charts a few texels so filtering does not pull in black
     for _ in range(4):
@@ -344,7 +352,7 @@ def main():
     v = np.asarray(mesh.vertices)
     tri = np.asarray(mesh.triangles)
     uv = uvs[faces_uv]  # (F,3,2)
-    tex, best = bake(v, tri, uv, [photos[i] for i in idx], [images[i] for i in idx], size)
+    tex, best = bake(v, tri, uv, [photos[i] for i in idx], [images[i] for i in idx], size, option("--blend", 1))
     print(f"baked: {np.mean(best >= 0) * 100:.0f}% of faces textured ({time.time() - t0:.0f}s)", flush=True)
     Image.fromarray(tex).save(out + ".png")
     name = out.replace("\\", "/").split("/")[-1]
