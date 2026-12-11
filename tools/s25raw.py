@@ -46,6 +46,21 @@ class Photo:
     jpeg: bytes
 
 
+# S25 Ultra main camera, 4:3 JPEG at 3648x2736, calibrated with OpenCV on a checkerboard
+# (13 views, 0.32 px RMS); COLMAP's self-calibration on a real scan agrees within 0.3 %.
+# ARCore reports fy 15-30 % too large and varying between sessions (2848, 3110), so the
+# recorded intrinsics of full photos are replaced by these, scaled to the photo size.
+S25_MAIN_4X3 = (3648, 2736, 2488.6, 2489.9, 1823.4, 1338.3)
+
+
+def full_intrinsics(fx, fy, cx, cy, w, h):
+    W, H, FX, FY, CX, CY = S25_MAIN_4X3
+    if abs(w * H - h * W) > max(w, h) or abs(fy / fx - 1) < 0.05:
+        return fx, fy, cx, cy  # another aspect, or already square: keep the recorded values
+    k = w / W
+    return FX * k, FY * k, (CX + .5) * k - .5, (CY + .5) * k - .5
+
+
 @dataclass
 class FullPhoto:
     """full-resolution camera frame (sensor orientation, like Photo)"""
@@ -152,6 +167,7 @@ def load(path):
                     fx, fy, cx, cy, w, h, n = r.unpack("4f3i")
                     check_size(w * h if w > 0 and h > 0 else 0, MAX_FULL_PIXELS, "full photo dimensions")
                     check_size(n, MAX_FULL_BYTES, "full photo")
+                    fx, fy, cx, cy = full_intrinsics(fx, fy, cx, cy, w, h)
                     scan.full.append(FullPhoto(ts, np.array(v[:3]), np.array(v[3:]), fx, fy, cx, cy, w, h, r.take(n)))
                 else:
                     raise ValueError(f"bad record {tag!r}")
